@@ -44,6 +44,18 @@ export async function loadCell() {
     return { name, x: x - Math.cos(turn) * rack.parking, y: y - Math.sin(turn) * rack.parking, turn };
   })];
 
+  /** Places on the robot's tray, in the frame of its base. */
+  const { tray, base } = cell;
+  cell.traySlots = tray.slots.map((x) => ({ x, y: 0, z: tray.top + book.height / 2, turn: radians(tray.angle) }));
+  /** Boxes the tray is made of, as { size, centre } in the same frame. */
+  const long = tray.x[1] - tray.x[0], wide = 2 * tray.half_width;
+  cell.trayBoxes = [
+    { size: [long, wide, tray.thickness], centre: [(tray.x[0] + tray.x[1]) / 2, 0, tray.top - tray.thickness / 2] },
+    { size: [2 * tray.post[1], 2 * tray.post[1], tray.top - tray.thickness - base.top], centre: [tray.post[0], 0, (tray.top - tray.thickness + base.top) / 2] },
+    ...tray.slots.slice(1).map((x, i) => (
+      { size: [0.002, wide, tray.divider], centre: [(x + tray.slots[i]) / 2, 0, tray.top + tray.divider / 2] })),
+  ];
+
   /** Where piles go. Books in them lie with the spine towards the robot. */
   cell.pileSpots = cell.piles.angles.map((angle) => spot(cell.piles.radius, angle));
 
@@ -148,6 +160,14 @@ export function makeBase({ height, column }, { length, width, top, wheel }) {
     model.add(ball);
   }
   return { model, wheels };
+}
+
+/** The tray that carries books behind the arm, from the boxes that loadCell made for it. */
+export function makeTray({ trayBoxes }) {
+  const steel = new THREE.MeshStandardMaterial({ color: 0x59616d, roughness: 0.5, metalness: 0.3 });
+  const model = new THREE.Group();
+  model.add(...trayBoxes.map(({ size, centre }) => box(size, centre, steel)));
+  return model;
 }
 
 /** The outline of the base, to draw on the floor where the robot thinks it is. */

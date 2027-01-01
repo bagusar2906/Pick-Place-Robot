@@ -3,18 +3,25 @@ from itertools import combinations
 
 import pytest
 
-from server.cell import SLOTS
+from server.cell import CELL, SLOTS
 from server.sort import AROUND, READING_ORDER, NoRoom, sort_moves, targets
 
+TRAY = len(CELL["tray"]["slots"])
 ALL = [slot for rack in AROUND for slot in READING_ORDER[rack]]
 
 
 def carry_out(books, moves):
-    where = dict(books)
+    """Where the books are in the end. Also counts how often the robot has to drive."""
+    where, at, drives = dict(books), None, 0
     for book, slot in moves:
-        assert slot not in where.values()
+        ends = {SLOTS[i].rack for i in (where[book], slot) if i is not None}
+        assert slot is None or slot not in where.values()
+        assert len(ends) == 1, "books change racks on the tray"
+        drives += ends != {at}
+        at, = ends
         where[book] = slot
-    return where
+        assert list(where.values()).count(None) <= TRAY
+    return where, drives
 
 
 def test_reading_order():
@@ -32,16 +39,16 @@ def test_reading_order():
 @pytest.mark.parametrize("seed", range(8))
 def test_sorts(rack, seed):
     rng = random.Random(seed)
-    slots = rng.sample(range(len(SLOTS)), rng.choice((20, 60, 85, 89)))
+    slots = rng.sample(range(len(SLOTS)), rng.choice((20, 60, 85, 90)))
     books = list(enumerate(slots, 1))
     moves = sort_moves(books, rack)
-    where = carry_out(books, moves)
+    where, _ = carry_out(books, moves)
     scope = READING_ORDER[rack] if rack else ALL
     inside = [book for book, slot in books if slot in scope]
     places = [scope.index(where[book]) for book in inside]
     assert places == sorted(places)
     assert all(where[book] == slot for book, slot in books if slot not in scope)
-    assert len(moves) <= 1.5 * len(inside)
+    assert None not in where.values() and len(moves) <= 2 * len(inside)
     assert sort_moves([(book, where[book]) for book, _ in books], rack) == []
 
 
@@ -56,25 +63,43 @@ def test_moves_as_few_books_as_possible():
         assert sum(goal[book] == slot for book, slot in enumerate(now)) == best
 
 
-def test_swapped_books_need_one_empty_place():
+def test_swapped_books_need_no_empty_place():
     order = READING_ORDER["left"]
-    books = list(enumerate([order[1], order[0], *order[2:]], 1))
-    moves = sort_moves(books, "left")  # the left rack is full, so one waits in another
-    assert len(moves) == 3 and SLOTS[moves[0][1]].rack != "left"
-    full = books + [(100 + slot, slot) for slot in range(len(SLOTS)) if slot not in order]
-    with pytest.raises(NoRoom, match="empty place"):
-        sort_moves(full, "left")
+    books = list(enumerate([order[1], order[0], *order[2:]], 1)) + [(100 + slot, slot) for slot in range(len(SLOTS)) if slot not in order]
+    assert len(sort_moves(books, "left")) == 3  # one waits on the tray
 
 
-def test_does_not_drive_back_and_forth():
-    """One rack after the other where possible, instead of crossing the room for every book."""
+@pytest.mark.parametrize("rack", [None, "back"])
+def test_goes_on_after_a_stop(rack):
+    """Anywhere on the way, with what is on the tray then."""
+    rng = random.Random(5)
+    books = list(enumerate(rng.sample(range(len(SLOTS)), 86), 1))
+    moves, loads = sort_moves(books, rack), set()
+    for stop in range(0, len(moves), 3):
+        where, _ = carry_out(books, moves[:stop])
+        loads.add(list(where.values()).count(None))
+        rest = [(book, where[book]) for book, _ in books]
+        end, _ = carry_out(rest, sort_moves(rest, rack))
+        assert None not in end.values() and sort_moves(list(zip(end, end.values())), rack) == []
+    assert rack or len(loads) > 1
+
+
+def test_books_on_the_tray_need_room():
+    order = READING_ORDER["left"]
+    with pytest.raises(NoRoom, match="do not fit"):
+        sort_moves([*enumerate(order, 1), (99, None)], "left")
+    others = [slot for slot in range(len(SLOTS)) if slot not in order]
+    # The tray is full and so are all the racks, but for the places that the four on it leave.
+    books = [(n, None) for n in range(4)] + [(100 + slot, slot) for slot in others + order[:26]]
+    where, _ = carry_out(books, sort_moves(books, "left"))
+    assert [where[n] for n in range(4)] == sorted((where[n] for n in range(4)), key=order.index)
+
+
+def test_drives_little():
+    """Several books change racks with each drive."""
     rng = random.Random(3)
-    books = list(enumerate(rng.sample(range(len(SLOTS)), 85), 1))
-    where, at, drives = dict(books), None, 0
-    moves = sort_moves(books)
-    for book, slot in moves:
-        for rack in (SLOTS[where[book]].rack, SLOTS[slot].rack):
-            drives += rack != at
-            at = rack
-        where[book] = slot
-    assert drives < 1.4 * len(moves)
+    for _ in range(5):
+        books = list(enumerate(rng.sample(range(len(SLOTS)), 85), 1))
+        moves = sort_moves(books)
+        _, drives = carry_out(books, moves)
+        assert drives < 40

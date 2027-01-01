@@ -161,7 +161,8 @@ def _books_described(wish, books, source, to, storing):
     if not place and storing and not color:
         place = "table"  # what is to be put away
     chosen = [book for book in books if (not color or book["color"] == color) and (
-        book["place"] == place if place else to == "racks" and book["place"] == "table" or to != "racks" and book["place"] != to)]
+        book["place"] == place or storing and place == "table" and book["place"] == "tray" if place
+        else to == "racks" and book["place"] in ("table", "tray") or to != "racks" and book["place"] != to)]
     if count:
         number = int(count[1]) if count[1] else COUNTS[count[2]]
         if number > len(chosen):
@@ -222,6 +223,7 @@ Bringing a book to somebody means taking it to the table.
 - "check" takes stock: the robot looks at every shelf of one rack, or of all with "racks", to learn which book is where. Its books are empty.
 - "sort" puts the books of one rack, or of all with "racks", in order `by` "title" or "color". Its books are empty. It takes long.
 - `by` is null except for "sort".
+- The place "tray" in the list means that the robot has the book with it.
 - Titles are subjects. A title with a numeral is a further volume on the same subject.
 - Choose books from the list yourself when the request leaves that open, and then few. The table has room for about {MOST_ON_TABLE}.
 - `reply` is one short sentence to the user on what the robot will do, and why if you chose the books.

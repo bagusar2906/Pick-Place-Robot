@@ -38,6 +38,7 @@ class Place:
     rack: str | None = None  # the name of the rack it is in
     flat: str | None = None  # "front" or "back", the cover that is up, if it lies flat
     thickness: float = THICKNESS
+    tray: bool = False  # on the robot's own tray. Then position and yaw are in the robot's frame
 
     def pose(self):
         """The book's frame in the world, 4 x 4."""
@@ -50,6 +51,8 @@ class Place:
 
     def seen_from(self, base):
         """The same place in the frame of a robot whose base is at (x, y, heading)."""
+        if self.tray:
+            return self
         return replace(self, position=tuple(to_base(base) @ np.subtract(self.position, (*base[:2], 0))), yaw=self.yaw - base[2])
 
 
@@ -98,6 +101,19 @@ def pile_below(place):
     return [Box(place.position, place.yaw, (*-half, TABLE["top"] - place.position[2]), (*half, -place.thickness / 2))]
 
 
+def _tray():
+    """Places for standing books on the tray behind the arm, and the boxes it is made of, both in the robot's frame."""
+    tray = CELL["tray"]
+    top, (back, front), half, post = tray["top"], tray["x"], tray["half_width"], tray["post"]
+    slots = [Place((x, 0, top + HEIGHT / 2), math.radians(tray["angle"]), tray=True) for x in tray["slots"]]
+    boxes = [((back, -half, top - tray["thickness"]), (front, half, top)),
+             ((post[0] - post[1], -post[1], CELL["base"]["top"]), (post[0] + post[1], post[1], top))]
+    boxes += [(((a + b) / 2 - 0.001, -half, top), ((a + b) / 2 + 0.001, half, top + tray["divider"]))
+              for a, b in zip(tray["slots"], tray["slots"][1:])]
+    return slots, Box((0, 0, 0), 0, *zip(*boxes))
+
+
+TRAY_SLOTS, TRAY_BOX = _tray()
 TABLE_BOX = Box((0, 0, 0), 0, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))
 
 

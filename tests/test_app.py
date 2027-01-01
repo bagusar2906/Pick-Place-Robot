@@ -155,6 +155,8 @@ async def test_sort(client):
     assert status == 200 and {move["id"] for move in reply["moves"]} <= {1, 2} and reply["moves"]
     assert (await post(books=[]))[1] == {"moves": []}
     full = [{"id": i, "slot": i - 1} for i in range(1, 91)]
-    assert (await post(books=full))[0] == 422
-    for bad in ({}, {"books": [{"id": 1}]}, {"books": [{"id": 1, "slot": 90}]}, {"books": [books[0], books[0]]}, {"books": books, "rack": "attic"}):
+    assert await post(books=full, at="left") == (200, {"moves": (await post(books=full))[1]["moves"]})
+    assert (await post(books=[{"id": 1, "slot": None}], rack="back"))[1]["moves"] == [{"id": 1, "slot": 89}]
+    assert (await post(books=[{"id": i, "slot": i} for i in range(18, 30)] + [{"id": i, "slot": i} for i in range(18)] + [{"id": 99, "slot": None}], rack="left"))[0] == 422
+    for bad in ({}, {"books": [{"id": 1}]}, {"books": [{"id": 1, "slot": 90}]}, {"books": [books[0], books[0]]}, {"books": [{"id": i, "slot": None} for i in range(5)]}, {"books": books, "at": "table"}, {"books": books, "rack": "attic"}):
         assert (await post(**bad))[0] == 400

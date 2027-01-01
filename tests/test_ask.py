@@ -66,6 +66,12 @@ def test_says_what_is_not_understood(text, message):
         understand(text, BOOKS)
 
 
+def test_knows_books_on_the_tray():
+    books = [book | ({"place": "tray"} if book["id"] == 2 else {}) for book in BOOKS]
+    assert understand("bring me chess", books) == [move("table", 2)]
+    assert understand("put everything away", books) == [move("racks", 1, 2, 5)]
+
+
 def test_checks_actions():
     many = [{"id": n, "title": "Law", "color": "red", "place": "left"} for n in range(20)]
     for actions in ([move("table", *range(12))], [move("attic", 1)], [move("left")], [move("left", 99)], [{"do": "drive", "to": "racks"}]):

@@ -74,16 +74,26 @@ a tag counts as empty. At the end the page says which books were not where the l
 
 "Take stock of the left rack" does the same for one rack.
 
+## The tray
+
+Behind the arm is a tray for four standing books. When several are to go somewhere, the robot loads the tray, even from more than one
+rack, takes one more in the gripper and drives once. The tray is higher than the table and within the reach of the folded arm, so
+the robot drives and turns as it would without it. The planner keeps the arm clear of the tray and its books. In the simulation a book
+on the tray is clamped, so it cannot fall over. If the robot is stopped on its way, the books stay on the tray: **Fill the racks** and
+**Sort** put them away, and so does the button beside each book.
+
+The tray saves drives, but little time in this small room: loading and unloading a book takes the arm about as long as a short drive.
+
 ## Sorting the shelves
 
 **Sort** first takes stock, because a book where the list has an empty place would be run into. Then `server/sort.py` works out the
 moves. Books run from the top shelf down and from left to right, and over all racks from the left one by way of the back one to the
-right one. Empty places may stay anywhere between the books, so that as many books as possible can stay where they are. When books have
-only swapped places with each other, one of them waits in an empty place, so at least one of the 90 has to be empty. Of the moves that
-are possible next, the robot takes one that needs the least driving.
+right one. Empty places may stay anywhere between the books, so that as many books as possible can stay where they are. Books change
+racks on the tray, several at a time. When books have only swapped places with each other, one of them waits on the tray, so it
+works with full racks too.
 
-Sorting one rack takes about 30 moves of 10 to 15 seconds each. All racks take far longer, since most books change racks. After
-**Stop**, **Sort** goes on from where it was. "Sort the left rack by colour" works as a request too.
+Sorting one rack takes about 30 moves of 10 to 15 seconds each. All racks take 150 to 180 moves, or about 35 minutes, since most books
+change racks. After **Stop**, **Sort** goes on from where it was. "Sort the left rack by colour" works as a request too.
 
 ## How the robot knows where it is
 
@@ -147,7 +157,7 @@ Good to know:
 
 `POST /api/plan` with `{"joints": [6 angles], "base": [x, y, heading], "take": place, "put": place, "others": [place, ...]}`
 returns `{"stages": [{"name", "points": [{"t", "q"}], "gripper": "close" | "open" | "suck" | "release" | null}], "flat"}`.
-A place is `{"slot": 0-89}` in a rack, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
+A place is `{"slot": 0-89}` in a rack, `{"tray": 0-3}` on the tray, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
 a book's centre, the direction from its spine to its opening edge, and for a book that lies which cover is up, `"front"` or `"back"`.
 For `put` that may be `"any"`; the answer's `flat` tells which it became. One move cannot take a lying book into a rack. `others` are the books to stay clear of.
 A place may have the `"thickness"` of its book in metres, 0.03 to 0.045. Without it the book counts as 0.045 thick.
@@ -170,8 +180,9 @@ the rack or table it was measured from, `tags` how many of its two tags were see
 `{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
 if it does not understand.
 
-`POST /api/sort` with `{"rack", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot"}]}` that sort a rack, or all without `rack`.
-`books` are all books in the racks, in the wanted order. It returns 422 if an empty place is missing.
+`POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot"}]}` that sort a rack, or all without `rack`.
+`books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack
+where the robot is. It returns 422 if the books on the tray do not fit.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.

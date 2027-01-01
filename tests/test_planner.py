@@ -5,9 +5,9 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, Place, book_box, thickness_of
+from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, thickness_of
 from server.drive import BASE, OBSTACLES, drive, find_way
-from server.kinematics import Robot, level_pose
+from server.kinematics import Robot, level_pose, translation
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
 from server.vision import VIEWS, Vision
 
@@ -92,12 +92,57 @@ def carry_over(planner, take, put, others=(), off=(0, 0, 0)):
 @pytest.mark.parametrize("index", range(len(SLOTS)))
 def test_every_slot_both_ways(planner, index):
     spot = index % 5
-    # Every other place is taken, by books of all sizes.
-    others = [replace(place, thickness=thickness_of(i + 1)) for i, place in enumerate([*SPOTS, *SLOTS]) if i not in (spot, 5 + index)]
+    # Every other place is taken, by books of all sizes. So is the tray.
+    others = [replace(place, thickness=thickness_of(i + 1)) for i, place in enumerate([*SPOTS, *SLOTS, *TRAY_SLOTS]) if i not in (spot, 5 + index)]
     slot, spot = (replace(place, thickness=thickness_of(index + 1)) for place in (SLOTS[index], SPOTS[spot]))
     off = np.random.default_rng(index).uniform(-1, 1, 3) * (0.03, 0.03, 0.045)
     carry_over(planner, spot, slot, others, off)
     carry_over(planner, slot, spot, others, off)
+
+
+def stage_name(stages, point):
+    return next(stage["name"] for stage in stages if point in stage["points"])
+
+
+def onto_tray_and_back(planner, place, on_tray, others, base):
+    """Loads a book and unloads it again, checking everything."""
+    here = Planner(planner.robot, others, base)
+    for take, put, last in ((place, on_tray, "lower"), (on_tray, place, "insert" if place.rack else "lower")):
+        stages, _, hold = here.move_book(HOME, take, put)
+        assert hold is None and [s["name"] for s in stages] == ["approach", "reach", "lift", "carry", last, "retreat", "home"]
+        grip = np.linalg.inv(here.robot.tcp(stages[1]["points"][-1]["q"])) @ take.seen_from(base).pose()
+        assert np.allclose(here.robot.tcp(stages[4]["points"][-1]["q"]) @ grip, translation((0, 0, 0.001)) @ put.seen_from(base).pose(), atol=1e-4)
+        book = next(h.book for h in finger_holds(take.thickness) if np.allclose(np.linalg.inv(h.tool), grip, atol=1e-4))
+        check(here, stages, others, take, put, book)
+        # The elbow may get below the tray. Checked apart from the planner's own rules, with the whole arm but the shoulder.
+        for point in (point for stage in stages for point in stage["points"]):
+            frames = here.robot.link_frames(np.array(point["q"]))
+            arm = np.hstack([f[:3, :3] @ p + f[:3, 3:] for f, p in list(zip(frames, here.robot.surfaces))[1:]])
+            assert not TRAY_BOX.hit_by(arm), stage_name(stages, point)
+
+
+@pytest.mark.parametrize("index", range(len(SLOTS) + len(SPOTS)))
+def test_every_place_to_the_tray_and_back(planner, index):
+    places = [replace(place, thickness=thickness_of(i + 1)) for i, place in enumerate([*SLOTS, *SPOTS])]
+    place, on_tray = places[index], index % len(TRAY_SLOTS)
+    others = [other for other in places if other is not place]
+    others += [replace(other, thickness=thickness_of(i + 1)) for i, other in enumerate(TRAY_SLOTS) if i != on_tray]
+    off = np.random.default_rng(index).uniform(-1, 1, 3) * (0.03, 0.03, 0.045)
+    base = tuple(np.add(PARKING[place.rack or "table"], off))
+    onto_tray_and_back(planner, place, replace(TRAY_SLOTS[on_tray], thickness=place.thickness), others, base)
+
+
+def test_tray_rules(planner):
+    """The tray goes where the robot goes, and fits under the folded arm with its book."""
+    assert all(place.seen_from((3, 2, 1)) == place for place in TRAY_SLOTS)
+    full = Planner(planner.robot, TRAY_SLOTS)
+    assert full.is_free(HOME) and all(full.is_free(HOME, hold.book) for hold in finger_holds())
+    corners = [math.hypot(x, CELL["tray"]["half_width"]) for x in CELL["tray"]["x"]]
+    assert max(corners) < BASE["folded_radius"] and CELL["tray"]["top"] - CELL["tray"]["thickness"] > TABLE["top"]
+    with pytest.raises(PlanningError, match="not parked"):
+        planner.move_book(HOME, TRAY_SLOTS[0], SLOTS[0])
+    with pytest.raises(PlanningError, match="has to stand"):
+        planner.move_book(HOME, Place((0.72, 0, TABLE["top"] + 0.02), 0, flat="front"), TRAY_SLOTS[0])
 
 
 def test_the_book_stays_upright_and_lands_in_its_place(planner):

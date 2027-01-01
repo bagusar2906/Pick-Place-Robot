@@ -17,7 +17,7 @@ from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .ask import RACK_NAMES, NotUnderstood, ask, claude
-from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, Place
+from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .sort import NoRoom, sort_moves
@@ -62,7 +62,7 @@ async def read_json(request):
 # --- pick and place -------------------------------------------------------------------
 
 def read_place(value, name):
-    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw", "flat"} (on the table).
+    """A Place from {"slot": n} (in a rack), {"tray": n}, {"spot": n} or {"position", "yaw", "flat"} (on the table).
 
     All may have the "thickness" of the book, else it counts as one of the thickest."""
     if not isinstance(value, dict):
@@ -70,7 +70,7 @@ def read_place(value, name):
     thickness, = numbers([value.get("thickness", THICKNESS)], 1, "thickness")
     if not min(THICKNESSES) <= thickness <= THICKNESS:
         raise ValueError(f"thickness must be from {min(THICKNESSES)} to {THICKNESS}")
-    for key, places in (("slot", SLOTS), ("spot", SPOTS)):
+    for key, places in (("slot", SLOTS), ("tray", TRAY_SLOTS), ("spot", SPOTS)):
         if key in value:
             if type(value[key]) is not int or not 0 <= value[key] < len(places):
                 raise ValueError(f"{key} must be a whole number from 0 to {len(places) - 1}")
@@ -149,7 +149,7 @@ async def detect(request):
 
 
 def read_book(value):
-    if (not isinstance(value, dict) or type(value.get("id")) is not int or value.get("place") not in ("table", *RACK_NAMES)
+    if (not isinstance(value, dict) or type(value.get("id")) is not int or value.get("place") not in ("table", "tray", *RACK_NAMES)
             or any(not isinstance(value.get(key), str) or not 0 < len(value[key]) <= 60 for key in ("title", "color"))):
         raise ValueError('each of the books must have "id", "title", "color" and "place"')
     return {key: value[key] for key in ("id", "title", "color", "place")}
@@ -176,23 +176,27 @@ async def wish(request):
 
 
 async def sort(request):
-    """Plans sorting a rack, or all of them, see sort.py. "books" are all books in the racks, as they should stand."""
+    """Plans sorting a rack, or all of them, see sort.py. "books" are all books in the racks
+    and on the tray, as they should stand. Those on the tray have the slot null, and so has a move to there. "at" is the rack where the robot is."""
     try:
         body = await read_json(request)
-        rack, books = body.get("rack"), body.get("books")
-        if rack is not None and rack not in RACK_NAMES:
-            raise ValueError(f"rack must be one of {', '.join(RACK_NAMES)}")
+        rack, at, books = body.get("rack"), body.get("at"), body.get("books")
+        if any(name is not None and name not in RACK_NAMES for name in (rack, at)):
+            raise ValueError(f"rack and at must be one of {', '.join(RACK_NAMES)}")
         if not isinstance(books, list) or any(
-                not isinstance(book, dict) or type(book.get("id")) is not int or type(book.get("slot")) is not int
-                or not 0 <= book["slot"] < len(SLOTS) for book in books):
-            raise ValueError(f'each of the books must have an "id" and a "slot" from 0 to {len(SLOTS) - 1}')
+                not isinstance(book, dict) or type(book.get("id")) is not int or "slot" not in book
+                or book["slot"] is not None and (type(book["slot"]) is not int or not 0 <= book["slot"] < len(SLOTS)) for book in books):
+            raise ValueError(f'each of the books must have an "id" and a "slot" from 0 to {len(SLOTS) - 1}, or null')
         books = [(book["id"], book["slot"]) for book in books]
-        if any(len(set(column)) < len(books) for column in zip(*books)):
+        slots = [slot for _, slot in books if slot is not None]
+        if len({book for book, _ in books}) < len(books) or len(set(slots)) < len(slots):
             raise ValueError("no two books may have the same id or slot")
+        if len(books) - len(slots) > len(TRAY_SLOTS):
+            raise ValueError(f"the tray holds {len(TRAY_SLOTS)} books")
     except ValueError as e:
         return error(400, str(e))
     try:
-        moves = sort_moves(books, rack)
+        moves = sort_moves(books, rack, at)
     except NoRoom as e:
         return error(422, str(e))
     return web.json_response({"moves": [{"id": book, "slot": slot} for book, slot in moves]})

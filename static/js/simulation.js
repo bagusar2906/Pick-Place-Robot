@@ -99,6 +99,7 @@ class Simulation {
     this.belief = [0, 0, 0];                // where the robot thinks its base is. robot.pose is where it really is
     this.slip = null;                       // how the current drive goes wrong
     this.held = null;                       // { book, pose relative to the gripper } while holding one
+    this.riding = new Map();                // book on the tray -> its pose relative to the base
     this.run = null;
     this.onStage = () => {};
     this.pendingTime = 0;
@@ -135,8 +136,12 @@ class Simulation {
     const { length: long, width, top: high } = cell.base;
     const chassis = this.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased());
     this.world.createCollider(RAPIER.ColliderDesc.cuboid(long / 2, width / 2, high / 2 - 0.005).setTranslation(0, 0, high / 2 + 0.005), chassis);
+    for (const { size, centre } of cell.trayBoxes) {
+      this.world.createCollider(RAPIER.ColliderDesc.cuboid(...size.map((v) => v / 2)).setTranslation(...centre), chassis);
+    }
     this.linkBodies.push({ link: robot.base, body: chassis });
-    this.chassis = new THREE.Box3(new THREE.Vector3(-long / 2, -width / 2, 0), new THREE.Vector3(long / 2, width / 2, high));
+    this.chassis = [{ size: [long, width, high], centre: [0, 0, high / 2] }, ...cell.trayBoxes].map(({ size, centre }) => (
+      new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(...centre), new THREE.Vector3(...size))));
     this.reset();
   }
 
@@ -152,6 +157,7 @@ class Simulation {
   reset() {
     this.stop();
     this.release();
+    for (const book of [...this.riding.keys()]) this.unload(book);
     this.gripperClosed = false;
     this.belief = [0, 0, 0];
     this.robot.setBase([off(PUT_DOWN.shift), off(PUT_DOWN.shift), off(PUT_DOWN.turn)]);
@@ -195,10 +201,10 @@ class Simulation {
 
   /**
    * Moves a book by hand on the table. It keeps standing or lying; a lying one goes on top of another
-   * that it is moved over. Books with others on top, and moves into another book, are refused.
+   * that it is moved over. Books on the robot's tray or with others on top, and moves into another book, are refused.
    */
   moveBook(book, { x, y, turn }) {
-    if (this.isCovered(book)) return;
+    if (this.isCovered(book) || this.riding.has(book)) return;
     const { table, book: { height }, piles } = this.cell;
     const { flat } = book;
     const place = {
@@ -243,6 +249,7 @@ class Simulation {
 
   /** From here on the book is carried rigidly, until it is released. Fingers push it to the middle as they close. */
   hold(book, centred = false) {
+    this.unload(book);
     const pose = this.robot.tcp.matrixWorld.clone().invert().multiply(book.object.matrixWorld);
     if (centred) {
       const position = new THREE.Vector3().setFromMatrixPosition(pose).setY(0);
@@ -273,6 +280,21 @@ class Simulation {
     this.held = null;
     book.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
     book.halt();
+    this.load(book);
+  }
+
+  /** If a book stands on the tray, it is clamped there and rides along. */
+  load(book) {
+    const at = this.robot.base.worldToLocal(book.object.position.clone());
+    const slot = this.cell.traySlots.find((place) => at.distanceTo(place) < SEATED);
+    if (!slot) return;
+    const pose = new THREE.Matrix4().compose(new THREE.Vector3(slot.x, slot.y, slot.z), this.robot.base.quaternion.clone().invert().multiply(book.object.quaternion), new THREE.Vector3(1, 1, 1));
+    this.riding.set(book, pose);
+    book.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
+  }
+
+  unload(book) {
+    if (this.riding.delete(book)) book.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
   }
 
   /** The book that stands squarely between the fingers, if any. */
@@ -385,7 +407,10 @@ class Simulation {
       }
     }
     const local = new THREE.Vector3();
-    if (points.some((p) => this.chassis.containsPoint(this.robot.base.worldToLocal(local.copy(p))))) return true;
+    if (points.some((p) => {
+      this.robot.base.worldToLocal(local.copy(p));
+      return this.chassis.some((box) => box.containsPoint(local));
+    })) return true;
     return this.solids.some(({ box, toLocal }) => points.some((p) => box.containsPoint(local.copy(p).applyMatrix4(toLocal))));
   }
 
@@ -447,10 +472,12 @@ class Simulation {
       body.setNextKinematicTranslation(position);
       body.setNextKinematicRotation(rotation);
     }
-    if (this.held) {
-      this.robot.tcp.matrixWorld.clone().multiply(this.held.pose).decompose(position, rotation, scale);
-      this.held.book.body.setNextKinematicTranslation(position);
-      this.held.book.body.setNextKinematicRotation(rotation);
+    const carried = [...this.riding].map(([book, pose]) => [book, this.robot.base, pose]);
+    if (this.held) carried.push([this.held.book, this.robot.tcp, this.held.pose]);
+    for (const [{ body }, frame, pose] of carried) {
+      frame.matrixWorld.clone().multiply(pose).decompose(position, rotation, scale);
+      body.setNextKinematicTranslation(position);
+      body.setNextKinematicRotation(rotation);
     }
   }
 
@@ -459,7 +486,7 @@ class Simulation {
     if (this.run) this.advanceRun(fingersStopped);
     this.moveLinks();
     this.world.step();
-    for (const book of this.books) if (!book.body.isSleeping()) book.sync();
+    for (const book of this.books) if (!book.body.isSleeping() || this.riding.has(book)) book.sync();
   }
 
   /** Advances by `seconds` of real time in fixed steps. */

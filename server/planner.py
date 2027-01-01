@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, Box, book_box, pile_below, to_base
+from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, TRAY_BOX, Box, book_box, pile_below, to_base
 from .drive import drive
 from .kinematics import Robot, rotation, translation
 from .vision import VIEWS, Camera
@@ -122,7 +122,7 @@ class Planner:
         racks = [rack for rack in RACKS if near(rack.origin)]
         self.boards = [rack.boards.seen_from(base) for rack in racks]
         self.blocks = [rack.block.seen_from(base) for rack in racks]
-        self.books = [book_box(place.seen_from(base)) for place in obstacles if near(place.position)]
+        self.books = [book_box(place.seen_from(base)) for place in obstacles if place.tray or near(place.position)]
 
     def at(self, base):
         """The same robot and books with the base somewhere else."""
@@ -168,7 +168,7 @@ class Planner:
         margin = TIGHT if reaching else self.clearance
         if reaching and carried is not None:
             parts[5] = hands
-            if any(box.hit_by(book, -0.0005) for box in (self.table, *self.boards, *self.books)):
+            if any(box.hit_by(book, -0.0005) for box in (self.table, TRAY_BOX, *self.boards, *self.books)):
                 return False
         points = np.hstack(parts[1:])
         if carried is None and reaching and self.touched and self.touched.hit_by(points, -0.0005):
@@ -177,7 +177,7 @@ class Planner:
             return False
         if any(box.hit_by(points, margin) for box in (self.boards if reaching else self.blocks)):
             return False
-        return not any(book.hit_by(np.hstack(parts[2:]), margin) for book in self.books)
+        return not any(box.hit_by(points, margin) for box in (TRAY_BOX, *self.books))
 
     def edge_is_free(self, a, b, carried=None):
         """Checks the joint move from a to b, without a itself: coarsely first, as most collisions are large."""
@@ -431,21 +431,23 @@ class Planner:
         If `put` is at another parking place the stages end with the book in the folded arm, and `hold` is what
         place_book needs to go on from there. Where exactly the robot will stand is only known after the drive,
         so here it is only made sure that the book could be put there from the middle of the parking place.
+        The tray is always at hand, so to or from there the robot has to be parked at the other place.
         """
         put = replace(put, thickness=take.thickness)
         if not take.flat and not put.flat:
             options = [(finger_holds(take.thickness), put)]
         else:
-            if take.rack or put.rack:
-                raise PlanningError("A book has to stand before it can go into a rack.", "take")
+            if take.rack or put.rack or take.tray or put.tray:
+                raise PlanningError("A book has to stand before it can go into a rack or onto the tray.", "take")
             if take.flat and put.flat:
                 raise PlanningError("The robot only turns books between lying and standing.", "put")
             covers = [take.flat or put.flat] if (take.flat or put.flat) != "any" else ["front", "back"]
             options = [(cup_holds(cover, take.thickness), replace(put, flat=put.flat and cover)) for cover in covers]
-        if not parked(self.base, PARKING[take.rack or "table"]):
-            raise PlanningError("The robot is not parked where the book is.", "take")
+        if not parked(self.base, PARKING[(put if take.tray else take).rack or "table"]):
+            what, target = ("is to go", "put") if take.tray else ("is", "take")
+            raise PlanningError(f"The robot is not parked where the book {what}.", target)
 
-        stays = take.rack == put.rack
+        stays = take.tray or put.tray or take.rack == put.rack
         there = self if stays else self.at(PARKING[put.rack or "table"])
         away = self._start(joints)
         start = away[-1]
