@@ -18,6 +18,10 @@ class Robot {
   constructor(data, model, height) {
     this.root = new THREE.Group();
     this.root.position.z = height;
+    this.base = new THREE.Group();  // drives around with everything on it
+    this.base.add(this.root);
+    this.pose = [0, 0, 0];
+    this.wheels = [];               // left, right
     this.links = {};
     this.hulls = {};
     this.arm = [];       // the six joints, from the foot up
@@ -60,6 +64,19 @@ class Robot {
 
   setAngles(values) { this.arm.forEach((joint, i) => this.setJoint(joint, values[i])); }
 
+  /** Puts the base at x, y, heading. If it drove there, the wheels turn by as much as they rolled. */
+  setBase([x, y, heading], { wheel, width } = {}) {
+    const [x0, y0, before] = this.pose;
+    if (wheel) {
+      const ahead = (x - x0) * Math.cos(heading) + (y - y0) * Math.sin(heading);
+      const turned = (heading - before) * (width - 0.045) / 2;
+      this.wheels.forEach((object, i) => { object.rotation.y += (ahead + (i ? turned : -turned)) / wheel; });
+    }
+    this.pose = [x, y, heading];
+    this.base.position.set(x, y, 0);
+    this.base.rotation.z = heading;
+  }
+
   /** Turns the fingers' linkage: 0 is wide open. */
   setGrip(angle) {
     this.grip = angle;
@@ -68,7 +85,7 @@ class Robot {
 
   /** Corners of every moving link, in the world. */
   corners() {
-    this.root.updateMatrixWorld(true);
+    this.base.updateMatrixWorld(true);
     return Object.entries(this.hulls).flatMap(([name, hull]) => (
       name === 'base' ? [] : hull.map((corner) => corner.clone().applyMatrix4(this.links[name].matrixWorld))));
   }

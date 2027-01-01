@@ -1,5 +1,9 @@
 {
-  "robot": { "height": 0.6, "pedestal": 0.11, "home": [0.762, -1.102, -1.481, 2.583, -0.809, 0] },
+  "robot": { "height": 0.6, "column": 0.08, "home": [0.762, -1.102, -1.481, 2.583, -0.809, 0] },
+  "base": {
+    "length": 0.5, "width": 0.42, "top": 0.15, "wheel": 0.07, "folded_radius": 0.57,
+    "speed": 0.8, "acceleration": 0.8, "turn_speed": 1.5, "turn_acceleration": 2.5
+  },
   "gripper": { "open": 0.1445, "hold": 0.4031, "shut": 0.8 },
   "suction": { "x": -0.08, "z": -0.085, "radius": 0.018 },
   "book": { "length": 0.15, "thickness": 0.045, "height": 0.21, "grip": 0.03, "cover_tag": 0.065 },
@@ -8,11 +12,11 @@
   "piles": { "radius": 0.72, "angles": [-29, 29], "max": 5 },
   "rack": {
     "sides": [
-      { "name": "left", "angle": 90 },
-      { "name": "right", "angle": -90 },
-      { "name": "back", "angle": 180 }
+      { "name": "left", "angle": 90, "position": [-0.6, 2.3] },
+      { "name": "right", "angle": -90, "position": [-0.6, -2.3] },
+      { "name": "back", "angle": 180, "position": [-2.8, 0] }
     ],
-    "front": 0.68,
+    "parking": 0.68,
     "width": 0.7,
     "depth": 0.24,
     "shelves": [0.1, 0.4, 0.7, 1.0, 1.3],

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
-from .cell import SLOTS, SPOTS, Place
+from .cell import PARKING, SLOTS, SPOTS, Place
 from .kinematics import ROBOT_FILE, Robot
 from .planner import Planner, PlanningError
 from .vision import Vision
@@ -73,11 +73,15 @@ def read_place(value, name):
 
 
 async def plan(request):
-    """Plans moving a book from "take" to "put", or without them the way home."""
+    """Plans moving a book from "take" to "put", or without them folding the arm and driving to "parking"."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
         places = [read_place(body.get(name), name) for name in ("take", "put")] if "take" in body or "put" in body else []
+        base = numbers(body.get("base", [0, 0, 0]), 3, "base")
+        parking = body.get("parking")
+        if parking is not None and parking not in list(PARKING):
+            raise ValueError(f"parking must be one of {', '.join(PARKING)}")
         others = body.get("others", [])
         if not isinstance(others, list) or len(others) > 60:
             raise ValueError("others must be a list of at most 60 places")
@@ -85,11 +89,11 @@ async def plan(request):
     except ValueError as e:
         return error(400, str(e))
     try:
-        planner = Planner(request.app[ROBOT], others)
+        planner = Planner(request.app[ROBOT], others, base)
         if places:
             stages, put = await asyncio.to_thread(planner.move_book, joints, *places)
         else:
-            stages, put = await asyncio.to_thread(planner.go_home, joints), None
+            stages, put = await asyncio.to_thread(planner.go_home, joints, parking), None
     except PlanningError as e:
         log.info("No plan: %s", e)
         return web.json_response({"error": str(e), "target": e.target}, status=422)

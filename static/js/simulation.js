@@ -86,7 +86,7 @@ class Simulation {
     const { x: [x0, x1], y: [y0, y1], top } = cell.table;
     this.addSolid([x1 - x0, y1 - y0, top], [(x0 + x1) / 2, (y0 + y1) / 2, top / 2]);
     for (const side of cell.rack.sides) {
-      const frame = standRack(new THREE.Object3D(), cell.rack, side);
+      const frame = standRack(new THREE.Object3D(), side);
       for (const { size, centre } of cell.rackBoxes) this.addSolid(size, centre, frame);
     }
 
@@ -105,6 +105,11 @@ class Simulation {
       this.world.createCollider(shape, body);
       return { link: robot.links[name], body };
     });
+    const { length: long, width, top: high } = cell.base;
+    const chassis = this.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased());
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(long / 2, width / 2, high / 2 - 0.005).setTranslation(0, 0, high / 2 + 0.005), chassis);
+    this.linkBodies.push({ link: robot.base, body: chassis });
+    this.chassis = new THREE.Box3(new THREE.Vector3(-long / 2, -width / 2, 0), new THREE.Vector3(long / 2, width / 2, high));
     this.reset();
   }
 
@@ -121,6 +126,7 @@ class Simulation {
     this.stop();
     this.release();
     this.gripperClosed = false;
+    this.robot.setBase([0, 0, 0]);
     this.robot.setAngles(this.cell.robot.home);
     this.robot.setGrip(this.cell.gripper.open);
     this.moveLinks(true);
@@ -277,6 +283,7 @@ class Simulation {
       }
     }
     const local = new THREE.Vector3();
+    if (points.some((p) => this.chassis.containsPoint(this.robot.base.worldToLocal(local.copy(p))))) return true;
     return this.solids.some(({ box, toLocal }) => points.some((p) => box.containsPoint(local.copy(p).applyMatrix4(toLocal))));
   }
 
@@ -308,7 +315,8 @@ class Simulation {
       return;
     }
     const { points, gripper } = run.stages[run.index];
-    this.robot.setAngles(sampleTrajectory(points, run.time));
+    this.robot.setAngles(sampleTrajectory(points, run.time, 'q'));
+    if (points[0].base) this.robot.setBase(sampleTrajectory(points, run.time, 'base'), this.cell.base);
     if (run.time < points.at(-1).t) return;
     if (gripper && !run.acted) {
       run.acted = true;
@@ -325,7 +333,7 @@ class Simulation {
   // --- stepping -------------------------------------------------------------------
 
   moveLinks(teleport = false) {
-    this.robot.root.updateMatrixWorld(true);
+    this.robot.base.updateMatrixWorld(true);
     const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
     for (const { link, body } of this.linkBodies) {
       link.matrixWorld.decompose(position, rotation, scale);
@@ -361,13 +369,14 @@ class Simulation {
   }
 }
 
-function sampleTrajectory(points, time) {
+/** Value `key` of a list of points { t, [key]: [...] } at a time in between. */
+function sampleTrajectory(points, time, key) {
   const next = points.findIndex((p) => p.t > time);
-  if (next === -1) return points.at(-1).q;
-  if (next === 0) return points[0].q;
+  if (next === -1) return points.at(-1)[key];
+  if (next === 0) return points[0][key];
   const a = points[next - 1], b = points[next];
   const f = (time - a.t) / (b.t - a.t);
-  return a.q.map((v, i) => v + (b.q[i] - v) * f);
+  return a[key].map((v, i) => v + (b[key][i] - v) * f);
 }
 
 /** Whether two books would overlap as seen from above, by the separating axis test. */

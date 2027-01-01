@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
-import { loadCell, makeBook, makePedestal, makeRack, makeSuctionCup, makeTable, standRack } from './cell.js';
+import { loadCell, makeBase, makeBook, makeParking, makeRack, makeSuctionCup, makeTable, standRack } from './cell.js';
 import { createSimulation } from './simulation.js';
 import { createViewer } from './viewer.js';
 
 const STAGE_NAMES = {
-  approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
+  drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
   insert: 'Put on the shelf', lower: 'Put on the table', stand: 'Stand it up', lay: 'Lay it down', retreat: 'Back off', home: 'Return',
 };
 const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [2, 3, 1, 4];  // the easiest to see come first
@@ -16,7 +16,7 @@ const NICE_PILE = 3;    // books in a pile before another one is started
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
-const viewer = createViewer($('view'), { eye: [2.35, -1.15, 2.3], target: [0, 0.05, 0.72], extent: 1.7, light: [1.1, -0.5, 1.7] });
+const viewer = createViewer($('view'), { eye: [4.5, -1.7, 4.6], target: [-0.9, -0.55, 0.3], extent: 3.4, light: [1.1, -0.5, 1.7] });
 
 function setStatus(text, bad = false) {
   $('status').textContent = text;
@@ -29,8 +29,11 @@ async function main() {
   const sim = await createSimulation(robot, cell);
   await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
   viewer.scene.add(
-    robot.root, makePedestal(cell.robot), makeTable(cell.table), ...sim.books.map((book) => book.object),
-    ...cell.rack.sides.map((side) => standRack(makeRack(cell.rack), cell.rack, side)));
+    robot.base, ...cell.parking.map((at) => makeParking(cell.base, at)), makeTable(cell.table), ...sim.books.map((book) => book.object),
+    ...cell.rack.sides.map((side) => standRack(makeRack(cell.rack), side)));
+  const { model: chassis, wheels } = makeBase(cell.robot, cell.base);
+  robot.base.add(chassis);
+  robot.wheels = wheels;
   robot.tcp.add(makeSuctionCup(cell.suction));
   const cameras = await createCameras(viewer, robot.tcp, { table: $('table-camera'), wrist: $('wrist-camera') });
   const shelved = new Map();  // slot index -> id of the book the wrist camera last saw there
@@ -71,7 +74,7 @@ async function main() {
   }
   function pointedBook() {
     if (busy()) return null;
-    const hit = raycaster.intersectObjects([robot.root, ...sim.books.map((book) => book.object)])[0]?.object;
+    const hit = raycaster.intersectObjects([robot.base, ...sim.books.map((book) => book.object)])[0]?.object;
     const book = sim.books.find(({ object }) => object === hit?.parent?.parent);
     return book && !sim.isHeld(book) && !sim.isCovered(book) ? book : null;
   }
@@ -152,7 +155,7 @@ async function main() {
   async function requestPlan(body) {
     const response = await fetch('/api/plan', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ joints: robot.angles, ...body }),
+      body: JSON.stringify({ joints: robot.angles, base: robot.pose, ...body }),
     }).catch(() => { throw new Error('The server is not answering. Is it still running?'); });
     const reply = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -184,11 +187,12 @@ async function main() {
     ...[...shelved].filter(([, other]) => other !== id).map(([slot]) => ({ slot })),
   ];
 
-  async function goHome(seen, current) {
-    const stages = await requestPlan({ others: othersThan(null, seen) });
+  /** Folds the arm and, if `parking` names a place, drives there. */
+  async function goHome(seen, current, parking = null) {
+    const stages = await requestPlan({ parking, others: othersThan(null, seen) });
     if (current.stopped) return;
     showStages(stages);
-    await play(stages, 0, 1, current);
+    await play(stages, 0, stages.length, current);
   }
 
   /** The books the camera sees on the table. If some are missing, the arm gets out of the way first. */
@@ -255,7 +259,9 @@ async function main() {
     setStatus(where(target));
 
     const byFingers = stages.some((stage) => stage.gripper === 'close');
-    if (!await play(stages, 0, 1, current)) return null;
+    const grip = stages.findIndex((stage) => stage.name === 'reach');
+    const backedOff = stages.findIndex((stage) => stage.name === 'retreat') + 1;
+    if (!await play(stages, 0, grip, current)) return null;
     if (byFingers) {
       const ahead = await look(cameras.wrist);
       if (!ahead.some((d) => d.id === id)) {
@@ -265,16 +271,16 @@ async function main() {
         throw new Error(`The gripper's camera sees ${other}.`);
       }
     }
-    if (!await play(stages, 1, 2, current)) return null;
+    if (!await play(stages, grip, grip + 1, current)) return null;
     if (!sim.held) {
       await goHome(seen, current);
       throw new Error(`The gripper could not get hold of ${name}.`);
     }
     shelved.delete(take.slot);
-    if (!await play(stages, 2, 6, current)) return null;
+    if (!await play(stages, grip + 1, backedOff, current)) return null;
     const placed = !byFingers || (await look(cameras.wrist)).some((d) => d.id === id);
     if (placed && target.i !== undefined) shelved.set(target.i, id);
-    if (!await play(stages, 6, stages.length, current)) return null;
+    if (!await play(stages, backedOff, stages.length, current)) return null;
     if (!placed) throw new Error(`The gripper's camera does not see ${name} where it was put down.`);
     return target;
   }
@@ -374,9 +380,21 @@ async function main() {
     sim.stop();
   });
   $('home').addEventListener('click', () => run(async (current) => {
-    await goHome(await look(cameras.table), current);
+    await goHome(await look(cameras.table), current, 'table');
     return 'Ready.';
   }));
+  const driveButtons = cell.parking.map(({ name }) => {
+    const button = document.createElement('button');
+    button.textContent = name === 'table' ? 'Table' : `${name[0].toUpperCase()}${name.slice(1)} rack`;
+    button.addEventListener('click', () => run(async (current) => {
+      const seen = await look(cameras.table);
+      setStatus(`Driving to the ${button.textContent.toLowerCase()}.`);
+      await goHome(seen, current, name);
+      return `The robot is at the ${button.textContent.toLowerCase()}.`;
+    }));
+    $('drives').append(button);
+    return button;
+  });
 
   const bookRows = sim.books.map((book) => {
     const row = document.createElement('li');
@@ -398,6 +416,7 @@ async function main() {
     $('moves').hidden = locked;
     $('stop').hidden = !locked;
     for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'rack', 'table-mode']) $(id).disabled = locked;
+    for (const button of driveButtons) button.disabled = locked;
     $('gripper').textContent = sim.held && sim.sucking ? 'Let go' : sim.gripperClosed ? 'Open gripper' : 'Close gripper';
     for (const { book, button, detail } of bookRows) {
       const slot = slotWith(book.id);

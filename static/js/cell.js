@@ -14,12 +14,12 @@ export async function loadCell() {
   const radians = THREE.MathUtils.degToRad;
 
   /** Places in the racks, in the server's order: { rack, shelf, place, x, y, z, turn }. Places count from the left. */
-  cell.slots = rack.sides.flatMap(({ name, angle }) => {
+  cell.slots = rack.sides.flatMap(({ name, angle, position }) => {
     const turn = radians(angle), c = Math.cos(turn), s = Math.sin(turn);
-    const d = rack.front + rack.inset + book.length / 2;
+    const d = rack.inset + book.length / 2;
     return rack.shelves.flatMap((top, shelf) => rack.columns.map((side, i) => ({
       rack: name, shelf: shelf + 1, place: rack.columns.length - i, turn,
-      x: c * d - s * side, y: s * d + c * side, z: top + book.height / 2,
+      x: position[0] + c * d - s * side, y: position[1] + s * d + c * side, z: top + book.height / 2,
     })));
   });
   /** Places on the table, all facing the robot: the usual ones, then others for when those are taken. */
@@ -27,6 +27,12 @@ export async function loadCell() {
     { x: radius * Math.cos(radians(angle)), y: radius * Math.sin(radians(angle)), z: table.top + book.height / 2, turn: radians(angle) });
   cell.spots = spots.angles.map((angle) => spot(spots.radius, angle));
   for (const radius of [0.76, 0.84, 0.68]) for (let angle = -32; angle <= 32; angle += 4) cell.spots.push(spot(radius, angle));
+
+  /** Where the robot stops to work: at the table and in front of each rack. */
+  cell.parking = [{ name: 'table', x: 0, y: 0, turn: 0 }, ...rack.sides.map(({ name, angle, position: [x, y] }) => {
+    const turn = radians(angle);
+    return { name, x: x - Math.cos(turn) * rack.parking, y: y - Math.sin(turn) * rack.parking, turn };
+  })];
 
   /** Where piles go. Books in them lie with the spine towards the robot. */
   cell.pileSpots = cell.piles.angles.map((angle) => spot(cell.piles.radius, angle));
@@ -43,10 +49,9 @@ export async function loadCell() {
 }
 
 /** Puts an object made in a rack's frame where that rack stands. */
-export function standRack(object, { front }, { angle }) {
-  const turn = THREE.MathUtils.degToRad(angle);
-  object.position.set(Math.cos(turn) * front, Math.sin(turn) * front, 0);
-  object.rotation.z = turn;
+export function standRack(object, { angle, position }) {
+  object.position.set(...position, 0);
+  object.rotation.z = THREE.MathUtils.degToRad(angle);
   return object;
 }
 
@@ -118,15 +123,54 @@ export function makeTable({ x: [x0, x1], y: [y0, y1], top, thickness }) {
   return model;
 }
 
-export function makePedestal({ height, pedestal }) {
+/** The wheeled base and the column that the arm stands on. Returns { model, wheels: [left, right] }. */
+export function makeBase({ height, column }, { length, width, top, wheel }) {
   const steel = new THREE.MeshStandardMaterial({ color: 0x59616d, roughness: 0.5, metalness: 0.3 });
+  const shell = new THREE.MeshStandardMaterial({ color: 0xe2e6ec, roughness: 0.45 });
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x1d2026, roughness: 0.85 });
+  const light = new THREE.MeshStandardMaterial({ color: 0x35c2ff, emissive: 0x1598d8 });
+  const tread = 0.045, low = 0.035;
   const model = new THREE.Group();
   model.add(
-    box([1.5 * pedestal, 1.5 * pedestal, height - 0.03], [0, 0, height / 2], steel),
-    box([2 * pedestal, 2 * pedestal, 0.015], [0, 0, height - 0.0075], steel),
-    box([3 * pedestal, 3 * pedestal, 0.015], [0, 0, 0.0075], steel));
+    box([length, width - 2 * tread - 0.01, top - low - 0.01], [0, 0, (top - 0.01 + low) / 2], shell),
+    box([length, width, 0.01], [0, 0, top - 0.005], steel),
+    box([0.004, width * 0.6, 0.012], [length / 2, 0, top - 0.04], light),  // the front
+    box([1.5 * column, 1.5 * column, height - top], [0, 0, (height + top) / 2], steel),
+    box([2.5 * column, 2.5 * column, 0.015], [0, 0, height - 0.0075], steel));
+  const wheels = [1, -1].map((side) => {
+    const turning = new THREE.Group();
+    const tyre = shadows(new THREE.Mesh(new THREE.CylinderGeometry(wheel, wheel, tread, 32), rubber));
+    turning.add(tyre, box([wheel * 1.5, tread + 0.002, 0.016], [0, 0, 0], shell), box([0.016, tread + 0.002, wheel * 1.5], [0, 0, 0], shell));
+    turning.position.set(0, side * (width - tread) / 2, wheel);
+    model.add(turning);
+    return turning;
+  });
+  for (const x of [-1, 1]) for (const y of [-1, 1]) {  // castors, which only follow
+    const ball = shadows(new THREE.Mesh(new THREE.SphereGeometry(0.022, 16, 12), rubber));
+    ball.position.set(x * (length / 2 - 0.04), y * (width / 2 - tread - 0.05), 0.022);
+    model.add(ball);
+  }
+  return { model, wheels };
+}
+
+/** Lines on the floor around a parking place. */
+export function makeParking({ length, width }, { x, y, turn }) {
+  const paint = new THREE.MeshStandardMaterial({ color: 0xf2c84b, roughness: 0.9 });
+  const model = new THREE.Group();
+  const a = length + 0.12, b = width + 0.12;
+  for (const side of [-1, 1]) {
+    for (const [size, at] of [[[a, 0.02], [0, side * b / 2]], [[0.02, b], [side * a / 2, 0]]]) {
+      const line = new THREE.Mesh(new THREE.PlaneGeometry(...size), paint);
+      line.position.set(...at, 0.002);
+      line.receiveShadow = true;
+      model.add(line);
+    }
+  }
+  model.position.set(x, y, 0);
+  model.rotation.z = turn;
   return model;
 }
+
 
 /** The suction cup on the side of the gripper, in the tool frame. It points along -z. */
 export function makeSuctionCup({ x, z, radius }) {

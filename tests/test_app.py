@@ -26,20 +26,23 @@ async def test_pages_and_script_types(client):
 async def test_plan(client):
     response = await client.post("/api/plan", json=PLAN)
     assert response.status == 200
-    assert [s["name"] for s in (await response.json())["stages"]][3:5] == ["carry", "insert"]
+    assert [s["name"] for s in (await response.json())["stages"]][3:7] == ["fold", "drive", "carry", "insert"]
     response = await client.post("/api/plan", json=PLAN | {"take": {"slot": 10}, "put": {"spot": 1}, "others": [ON_TABLE, {"slot": 11}]})
-    assert [s["name"] for s in (await response.json())["stages"]][3:5] == ["carry", "lower"]
+    assert [s["name"] for s in (await response.json())["stages"]][:2] == ["drive", "approach"]
 
 
 async def test_plan_home(client):
     response = await client.post("/api/plan", json={"joints": [0.5, -1.102, -1.481, 2.583, -0.809, 0]})
     assert [s["name"] for s in (await response.json())["stages"]] == ["home"]
+    response = await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-1, 0, 2], "parking": "left"})
+    (drive,) = (await response.json())["stages"]
+    assert drive["points"][-1]["base"][:2] == pytest.approx([-0.6, 1.62], abs=1e-3)
 
 
 @pytest.mark.parametrize("change, status", [
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
-    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"put": {"slot": 60}}, 400), ({"put": {"slot": "1"}}, 400),
+    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"parking": "attic"}, 400), ({"parking": ["left"]}, 400), ({"put": {"slot": 60}}, 400), ({"put": {"slot": "1"}}, 400),
     ({"put": {"spot": -1}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
 async def test_bad_plans(client, change, status):

@@ -1,14 +1,14 @@
 """The robot's surroundings: table, racks and books. Sizes come from cell.json, which the page reads too.
 
-Metres, z up from the floor. The robot stands at the origin, the table is ahead of it (+x), the racks are
-to its left (+y), its right and behind it. A book stands upright. Its yaw is the direction from its spine
+Metres, z up from the floor. At the table the robot parks at the origin and has the table ahead (+x).
+The racks stand elsewhere in the room, each with a parking place in front of it. A book stands upright. Its yaw is the direction from its spine
 to its opening edge, so the robot, which grips it by the spine, points the gripper that way.
 In a book's own frame x is that direction, z points to its top edge and the front cover faces -y.
 Books may also lie flat, on the table or on top of each other.
 """
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -35,15 +35,32 @@ class Place:
         t[:3, 3] = self.position
         return t
 
+    def seen_from(self, base):
+        """The same place in the frame of a robot whose base is at (x, y, heading)."""
+        return replace(self, position=tuple(to_base(base) @ np.subtract(self.position, (*base[:2], 0))), yaw=self.yaw - base[2])
+
+
+def to_base(base):
+    """Rotation from the room's axes to those of a base at (x, y, heading)."""
+    c, s = math.cos(base[2]), math.sin(base[2])
+    return np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
+
 
 class Box:
     """A box turned about the vertical, or several sharing one frame."""
 
     def __init__(self, origin, yaw, low, high):
         c, s = math.cos(yaw), math.sin(yaw)
+        self.yaw = yaw
         self.axes = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
         self.origin = np.asarray(origin, float)[:, None]
         self.low, self.high = np.atleast_2d(low)[:, :, None], np.atleast_2d(high)[:, :, None]
+
+    def seen_from(self, base):
+        """The same box in the frame of a robot whose base is at (x, y, heading)."""
+        box = Box(to_base(base) @ (self.origin[:, 0] - (*base[:2], 0)), self.yaw - base[2], 0, 0)
+        box.low, box.high = self.low, self.high
+        return box
 
     def hit_by(self, points, margin=0.0):
         """Whether any of the points (3 x n) is inside."""
@@ -72,12 +89,16 @@ TABLE_BOX = Box((0, 0, 0), 0, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1],
 
 
 class Rack:
-    """In a rack's own frame x leads into it and is 0 at its front, and y runs to the left as the robot sees it."""
+    """In a rack's own frame x leads into it and is 0 at its front, and y runs to the left as the robot sees it.
 
-    def __init__(self, name, angle):
+    `position` is the middle of its front, on the floor.
+    """
+
+    def __init__(self, name, angle, position):
         self.name, self.yaw = name, math.radians(angle)
         self.direction = np.array([math.cos(self.yaw), math.sin(self.yaw), 0])
-        origin = self.direction * RACK["front"]
+        origin = self.origin = np.array([*position, 0.0])
+        self.parking = (*(origin - self.direction * RACK["parking"])[:2].tolist(), self.yaw)
         half, depth, post, top = RACK["width"] / 2, RACK["depth"], RACK["post"], RACK["shelves"][-1]
         boxes = [((0, -half, z - RACK["thickness"]), (depth, half, z)) for z in RACK["shelves"]]
         boxes += [((x, y, 0), (x + post, y + post, top)) for x in (0, depth - post) for y in (-half, half - post)]
@@ -92,6 +113,7 @@ class Rack:
 
 
 RACKS = [Rack(**side) for side in RACK["sides"]]
+PARKING = {"table": (0.0, 0.0, 0.0)} | {rack.name: rack.parking for rack in RACKS}  # base poses
 SLOTS = [slot for rack in RACKS for slot in rack.slots]  # the page numbers them in the same order
 SPOTS = [Place((CELL["spots"]["radius"] * math.cos(a), CELL["spots"]["radius"] * math.sin(a), TABLE["top"] + HEIGHT / 2), a)
          for a in np.radians(CELL["spots"]["angles"]).tolist()]  # free places on the table

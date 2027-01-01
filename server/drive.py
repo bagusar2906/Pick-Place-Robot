@@ -1,0 +1,117 @@
+"""Driving the wheeled base: turn on the spot, go straight, turn. The arm is folded meanwhile.
+
+A base pose is (x, y, heading): where the middle of the base is on the floor and which way it faces.
+"""
+import heapq
+import math
+
+import numpy as np
+
+from .cell import CELL, RACKS, TABLE
+
+BASE = CELL["base"]
+SAMPLE_PERIOD = 0.05  # time between path points (s)
+# Around the table only the base counts, as the folded arm and its book pass above it. Racks are higher.
+TABLE_ROOM = math.hypot(BASE["length"], BASE["width"]) / 2 + 0.05
+RACK_ROOM = BASE["folded_radius"] + 0.03
+
+
+class Obstacle:
+    """A rectangle on the floor that the middle of the base must stay out of."""
+
+    def __init__(self, centre, yaw, half):
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.centre, self.axes, self.half = np.asarray(centre, float), np.array([[c, s], [-s, c]]), np.asarray(half, float)
+
+    def corners(self):
+        """Points to drive around, just outside."""
+        return [self.centre + (self.half + 0.02) * (a, b) @ self.axes for a in (-1, 1) for b in (-1, 1)]
+
+    def blocks(self, a, b):
+        """Whether the straight way from a to b leads through."""
+        start, end = self.axes @ (np.asarray(a) - self.centre), self.axes @ (np.asarray(b) - self.centre)
+        enter, leave = 0.0, 1.0
+        for p, d, h in zip(start, end - start, self.half):
+            if abs(d) < 1e-9:
+                if abs(p) >= h:
+                    return False
+                continue
+            near, far = sorted(((-h - p) / d, (h - p) / d))
+            enter, leave = max(enter, near), min(leave, far)
+        return enter < leave - 1e-9
+
+
+def _obstacles():
+    (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
+    found = [Obstacle(((x0 + x1) / 2, (y0 + y1) / 2), 0, ((x1 - x0) / 2 + TABLE_ROOM, (y1 - y0) / 2 + TABLE_ROOM))]
+    size = CELL["rack"]
+    for rack in RACKS:
+        centre = rack.origin[:2] + rack.direction[:2] * size["depth"] / 2
+        found.append(Obstacle(centre, rack.yaw, (size["depth"] / 2 + RACK_ROOM, size["width"] / 2 + RACK_ROOM)))
+    return found
+
+
+OBSTACLES = _obstacles()
+
+
+def find_way(start, goal):
+    """The shortest way from start to goal (x, y) as a list of points, or None. Dijkstra over the obstacles' corners."""
+    points = [np.array(start, float), np.array(goal, float), *(c for o in OBSTACLES for c in o.corners())]
+    best, previous, queue = {0: 0.0}, {}, [(0.0, 0)]
+    while queue:
+        cost, i = heapq.heappop(queue)
+        if i == 1:
+            way = [1]
+            while way[-1] in previous:
+                way.append(previous[way[-1]])
+            return [points[k] for k in reversed(way)]
+        if cost > best[i]:
+            continue
+        for j, point in enumerate(points):
+            total = cost + float(np.linalg.norm(point - points[i])) + 0.2  # fewer turns are worth a little way
+            if j != i and total < best.get(j, math.inf) and not any(o.blocks(points[i], point) for o in OBSTACLES):
+                best[j], previous[j] = total, i
+                heapq.heappush(queue, (total, j))
+    return None
+
+
+def ramp(distance, speed, acceleration):
+    """Distances covered at each sample of a stop-to-stop move."""
+    reached = min(speed, math.sqrt(distance * acceleration))
+    rise = reached / acceleration
+    total = 2 * rise + (distance - reached * rise) / reached
+    t = np.append(np.arange(SAMPLE_PERIOD, total - 1e-3, SAMPLE_PERIOD), total)
+    late = total - t
+    covered = np.where(t < rise, acceleration * t ** 2 / 2, np.where(
+        late < rise, distance - acceleration * late ** 2 / 2, reached * (t - rise / 2)))
+    return t, covered
+
+
+def drive(start, goal):
+    """A timed drive between two base poses, as [{"t", "base"}], or None if there is no way."""
+    way = find_way(start[:2], goal[:2])
+    if way is None:
+        return None
+    time, (x, y, heading) = 0.0, start
+    points = [{"t": 0.0, "base": [float(v) for v in start]}]
+
+    def turn(target):
+        nonlocal time, heading
+        angle = math.remainder(target - heading, 2 * math.pi)
+        if abs(angle) > 1e-4:
+            for t, covered in zip(*ramp(abs(angle), BASE["turn_speed"], BASE["turn_acceleration"])):
+                points.append({"t": time + t, "base": [x, y, heading + math.copysign(covered, angle)]})
+            time, heading = points[-1]["t"], heading + angle
+
+    for a, b in zip(way, way[1:]):
+        length = float(np.linalg.norm(b - a))
+        if length < 1e-4:
+            continue
+        direction = (b - a) / length
+        turn(math.atan2(direction[1], direction[0]))
+        for t, covered in zip(*ramp(length, BASE["speed"], BASE["acceleration"])):
+            x, y = (a + direction * covered).tolist()
+            points.append({"t": time + t, "base": [x, y, heading]})
+        time = points[-1]["t"]
+    turn(goal[2])
+    return [{"t": round(float(p["t"]), 4), "base": [round(float(v), 5) for v in p["base"]]} for p in points]
