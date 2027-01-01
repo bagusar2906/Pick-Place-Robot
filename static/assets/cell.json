@@ -1,9 +1,11 @@
 {
   "robot": { "height": 0.6, "pedestal": 0.11, "home": [0.762, -1.102, -1.481, 2.583, -0.809, 0] },
   "gripper": { "open": 0.1445, "hold": 0.4031, "shut": 0.8 },
-  "book": { "length": 0.15, "thickness": 0.045, "height": 0.21, "grip": 0.03 },
+  "suction": { "x": -0.08, "z": -0.085, "radius": 0.018 },
+  "book": { "length": 0.15, "thickness": 0.045, "height": 0.21, "grip": 0.03, "cover_tag": 0.065 },
   "table": { "x": [0.5, 1.05], "y": [-0.5, 0.5], "top": 0.6, "thickness": 0.03 },
   "spots": { "radius": 0.76, "angles": [-32, -16, 0, 16, 32] },
+  "piles": { "radius": 0.72, "angles": [-29, 29], "max": 5 },
   "rack": {
     "sides": [
       { "name": "left", "angle": 90 },

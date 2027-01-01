@@ -57,7 +57,7 @@ async def read_json(request):
 # --- pick and place -------------------------------------------------------------------
 
 def read_place(value, name):
-    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw"} (on the table)."""
+    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw", "flat"} (on the table)."""
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be an object")
     for key, places in (("slot", SLOTS), ("spot", SPOTS)):
@@ -66,7 +66,10 @@ def read_place(value, name):
                 raise ValueError(f"{key} must be a whole number from 0 to {len(places) - 1}")
             return places[value[key]]
     yaw, = numbers([value.get("yaw", 0)], 1, "yaw")
-    return Place(tuple(numbers(value.get("position"), 3, f"{name} position")), yaw)
+    flat = value.get("flat")
+    if flat not in ((None, "front", "back", "any") if name == "put" else (None, "front", "back")):
+        raise ValueError('flat must be "front", "back" or null, and may be "any" in put')
+    return Place(tuple(numbers(value.get("position"), 3, f"{name} position")), yaw, flat=flat)
 
 
 async def plan(request):
@@ -83,12 +86,15 @@ async def plan(request):
         return error(400, str(e))
     try:
         planner = Planner(request.app[ROBOT], others)
-        stages = await asyncio.to_thread(planner.move_book if places else planner.go_home, joints, *places)
+        if places:
+            stages, put = await asyncio.to_thread(planner.move_book, joints, *places)
+        else:
+            stages, put = await asyncio.to_thread(planner.go_home, joints), None
     except PlanningError as e:
         log.info("No plan: %s", e)
         return web.json_response({"error": str(e), "target": e.target}, status=422)
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
-    return web.json_response({"stages": stages})
+    return web.json_response({"stages": stages, "flat": put and put.flat})
 
 
 async def detect(request):

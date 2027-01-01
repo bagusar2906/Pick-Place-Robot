@@ -28,6 +28,9 @@ export async function loadCell() {
   cell.spots = spots.angles.map((angle) => spot(spots.radius, angle));
   for (const radius of [0.76, 0.84, 0.68]) for (let angle = -32; angle <= 32; angle += 4) cell.spots.push(spot(radius, angle));
 
+  /** Where piles go. Books in them lie with the spine towards the robot. */
+  cell.pileSpots = cell.piles.angles.map((angle) => spot(cell.piles.radius, angle));
+
   /** Boxes the racks are made of, as { rack index, size, centre } in the rack's frame: x leads into it, z is up. */
   const { width, depth, post, thickness } = rack;
   const height = rack.shelves.at(-1);
@@ -125,8 +128,24 @@ export function makePedestal({ height, pedestal }) {
   return model;
 }
 
-/** A hardback whose spine faces -x. Its tag is on the spine and on the top edge. */
-export async function makeBook({ length, thickness, height }, { id, title, color }) {
+/** The suction cup on the side of the gripper, in the tool frame. It points along -z. */
+export function makeSuctionCup({ x, z, radius }) {
+  const steel = new THREE.MeshStandardMaterial({ color: 0x8a919c, roughness: 0.4, metalness: 0.5 });
+  const rubber = new THREE.MeshStandardMaterial({ color: 0xd2572c, roughness: 0.7 });
+  const cylinder = (top, bottom, from, to, material) => {
+    const mesh = shadows(new THREE.Mesh(new THREE.CylinderGeometry(top, bottom, to - from, 24).rotateX(Math.PI / 2), material));
+    mesh.position.set(x, 0, (from + to) / 2);
+    return mesh;
+  };
+  const model = new THREE.Group();
+  model.add(
+    cylinder(0.007, 0.007, z + 0.018, -0.025, steel), cylinder(0.012, 0.012, z + 0.014, z + 0.022, steel),
+    cylinder(radius * 0.55, radius, z, z + 0.008, rubber), cylinder(radius * 0.8, radius * 0.55, z + 0.008, z + 0.015, rubber));
+  return model;
+}
+
+/** A hardback whose spine faces -x and its front cover -y, with tags on spine, top edge and covers. */
+export async function makeBook({ length, thickness, height, cover_tag: coverTag }, { id, title, color }) {
   const cover = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
   const paper = new THREE.MeshStandardMaterial({ color: 0xf3ead8, roughness: 0.9 });
   const model = new THREE.Group();
@@ -136,7 +155,8 @@ export async function makeBook({ length, thickness, height }, { id, title, color
     box([board, thickness, height], [(board - length) / 2, 0, 0], cover),
     box([length - board - lip, thickness - 2 * board, height - 2 * lip], [(board - lip) / 2, 0, 0], paper));
 
-  const tag = await new THREE.TextureLoader().loadAsync(`/static/assets/tag${id}.png`);
+  const load = (n) => new THREE.TextureLoader().loadAsync(`/static/assets/tag${n}.png`);
+  const [tag, front, back] = await Promise.all([load(id), load(10 + id), load(20 + id)]);
   const label = (map, w, h) => {
     map.colorSpace = THREE.SRGBColorSpace;
     map.anisotropy = 8;
@@ -154,6 +174,14 @@ export async function makeBook({ length, thickness, height }, { id, title, color
     mesh.position.set(-length / 2 - 0.0003, 0, z);
     return mesh;
   };
+  for (const [map, side] of [[front, 1], [back, -1]]) {
+    // On the front cover right is x, on the back cover -x. Up is z on both.
+    const mesh = label(map, 0.075, 0.075);
+    mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+      new THREE.Vector3(side, 0, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, -side, 0)));
+    mesh.position.set(0, -side * (thickness / 2 + 0.0003), coverTag);
+    model.add(mesh);
+  }
   const canvas = new OffscreenCanvas(128, 224);
   const context = canvas.getContext('2d');
   context.translate(64, 112);

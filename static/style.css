@@ -41,7 +41,7 @@ button:disabled, input:disabled, select:disabled { opacity: .5; cursor: default;
 .row > button { flex: 1; padding-inline: 6px; }
 [hidden] { display: none !important; }
 #stop { margin-top: 8px; }
-.choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); }
+.choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--muted); }
 select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); }
 .check { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 input { accent-color: var(--accent); }

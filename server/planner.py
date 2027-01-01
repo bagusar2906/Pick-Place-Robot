@@ -1,18 +1,20 @@
-"""Motion planning for moving a book from one place to another, in a rack or on the table.
+"""Motion planning for moving a book from one place to another, in a rack, on the table or on a pile.
 
 A plan is a list of stages. Each stage is a timed joint trajectory plus what the
 gripper does once the stage has finished.
 """
 import math
+from dataclasses import dataclass, replace
 
 import numpy as np
 
-from .cell import CELL, GRIP, HEIGHT, LENGTH, RACKS, TABLE_BOX, THICKNESS, book_box
-from .kinematics import Robot, level_pose, translation
+from .cell import CELL, GRIP, HEIGHT, LENGTH, RACKS, TABLE_BOX, THICKNESS, book_box, pile_below
+from .kinematics import Robot, rotation, translation
 from .vision import VIEWS
 
 HOME = np.array(CELL["robot"]["home"], float)
-BACK_OFF = 0.10         # the empty gripper starts and ends this far in front of a book (m)
+BACK_OFF = 0.10         # the open fingers start and end this far in front of a book (m)
+CUP_BACK_OFF = 0.05     # the same for the suction cup
 LIFT = 0.008            # height above the shelf at which a book goes in and out
 TABLE_LIFT = 0.06       # the same for the table
 FRONT_GAP = 0.03        # gap between a carried book and the rack before it goes in
@@ -31,9 +33,42 @@ def spread(low, high, spacing=0.03):
     return np.stack(np.meshgrid(*axes)).reshape(3, -1)
 
 
-# In the tool frame: x points out of the gripper, z is up when it is level.
-BOOK = spread((-GRIP, -THICKNESS / 2, -HEIGHT / 2), (LENGTH - GRIP, THICKNESS / 2, HEIGHT / 2))
-CAMERA = spread(np.subtract(VIEWS["wrist"]["position"], 0.02), np.add(VIEWS["wrist"]["position"], 0.02))
+@dataclass(frozen=True, eq=False)
+class Hold:
+    """A way to hold a book."""
+    tool: np.ndarray  # the gripper's tool frame in the book's frame. x points out of the gripper
+    back: np.ndarray  # from the hold to where the empty gripper comes from, in the tool frame
+    actions: tuple    # what the gripper does to take the book and to let go
+
+    @property
+    def book(self):
+        """Points of the book in the tool frame."""
+        half = np.array([LENGTH, THICKNESS, HEIGHT]) / 2
+        to_tool = np.linalg.inv(self.tool)
+        return to_tool[:3, :3] @ spread(-half, half) + to_tool[:3, 3:]
+
+
+def cup_holds(side):
+    """Ways to hold a book by the middle of a cover with the suction cup, which points along the tool's -z."""
+    holds = []
+    for along in (1, -1):
+        x, z = np.array([along, 0, 0]), np.array([0, side, 0])
+        t = np.eye(4)
+        t[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+        t[:3, 3] = z * THICKNESS / 2 - t[:3, :3] @ [CUP["x"], 0, CUP["z"]]
+        holds.append(Hold(t, np.array([0, 0, CUP_BACK_OFF]), ("suck", "release")))
+    return holds
+
+
+CUP = CELL["suction"]
+# The fingers hold a book by the spine, with the gripper either way up.
+FINGERS = [Hold(translation((GRIP - LENGTH / 2, 0, 0)) @ rotation((1, 0, 0), roll), np.array([-BACK_OFF, 0, 0]), ("close", "open"))
+           for roll in (0.0, math.pi)]
+CUPS = {"front": cup_holds(-1), "back": cup_holds(1)}
+# What else is on the gripper: the camera and the suction cup.
+ATTACHED = np.hstack([
+    spread(np.subtract(VIEWS["wrist"]["position"], 0.02), np.add(VIEWS["wrist"]["position"], 0.02)),
+    spread((CUP["x"] - CUP["radius"], -CUP["radius"], CUP["z"]), (CUP["x"] + CUP["radius"], CUP["radius"], -0.03), 0.015)])
 
 
 class PlanningError(Exception):
@@ -51,6 +86,7 @@ class Planner:
     """`obstacles` are the places of the books that stay where they are."""
 
     clearance = CLEARANCE
+    touched = None  # the book the empty gripper takes or has just let go: it may touch it but not run into it
 
     def __init__(self, robot=None, obstacles=()):
         self.robot = robot or Robot(CELL["robot"]["height"], CELL["gripper"]["open"])
@@ -58,15 +94,21 @@ class Planner:
 
     # --- validity -----------------------------------------------------------------
 
-    def is_free(self, q, carrying=False, reaching=False):
-        """Whether nothing collides. `reaching` allows going between the shelves, and smaller gaps."""
+    def is_free(self, q, carried=None, reaching=False):
+        """Whether nothing collides. `reaching` allows going between the shelves, and smaller gaps.
+
+        `carried` are points of the book in the gripper, in the tool frame.
+        """
         if not self.robot.within_limits(q):
             return False
         frames = self.robot.link_frames(q)
         tcp = frames[-1] @ self.robot.tool
         parts = [frame[:3, :3] @ points + frame[:3, 3:] for frame, points in zip(frames, self.robot.surfaces)]
-        tool = np.hstack([CAMERA, BOOK]) if carrying else CAMERA
-        parts[5] = np.hstack([parts[5], tcp[:3, :3] @ tool + tcp[:3, 3:]])
+        parts[5] = np.hstack([parts[5], tcp[:3, :3] @ ATTACHED + tcp[:3, 3:]])
+        hands = parts[5]
+        if carried is not None:
+            book = tcp[:3, :3] @ carried + tcp[:3, 3:]
+            parts[5] = np.hstack([hands, book])
 
         # The arm itself. The wrist, gripper and book must stay off the rest, the forearm off the foot.
         hand = np.hstack(parts[3:])
@@ -81,37 +123,39 @@ class Planner:
             return False
 
         # A carried book starts and ends on the surface, so close to it only the arm counts.
-        points = np.hstack(parts[1:])
         margin = TIGHT if reaching else self.clearance
-        if reaching and carrying:
-            points = np.hstack([*parts[1:5], parts[5][:, :-BOOK.shape[1]]])
-            if any(box.hit_by(parts[5], -0.0005) for box in (TABLE_BOX, *(rack.steel for rack in RACKS))):
+        if reaching and carried is not None:
+            parts[5] = hands
+            if any(box.hit_by(book, -0.0005) for box in (TABLE_BOX, *(rack.steel for rack in RACKS), *self.books)):
                 return False
+        points = np.hstack(parts[1:])
+        if carried is None and reaching and self.touched and self.touched.hit_by(points, -0.0005):
+            return False
         if points[2].min() < FLOOR or TABLE_BOX.hit_by(points, margin):
             return False
         if any((rack.steel if reaching else rack.block).hit_by(points, margin) for rack in RACKS):
             return False
         return not any(book.hit_by(np.hstack(parts[2:]), margin) for book in self.books)
 
-    def edge_is_free(self, a, b, carrying=False):
+    def edge_is_free(self, a, b, carried=None):
         """Checks the joint move from a to b, without a itself: coarsely first, as most collisions are large."""
         steps = max(1, math.ceil(np.abs(b - a).max() / 0.035))
         order = sorted(range(1, steps + 1), key=lambda k: (k % 8 != 0 and k != steps, k))
-        return all(self.is_free(a + (b - a) * k / steps, carrying) for k in order)
+        return all(self.is_free(a + (b - a) * k / steps, carried) for k in order)
 
     # --- paths --------------------------------------------------------------------
 
-    def joint_path(self, start, goal, carrying=False, max_samples=400):
+    def joint_path(self, start, goal, carried=None, max_samples=400):
         """Collision-free path: a straight joint move if possible, else RRT-Connect."""
-        if self.edge_is_free(start, goal, carrying):
+        if self.edge_is_free(start, goal, carried):
             return [start, goal]
         # Moves by way of a tucked-in arm are short to find and look natural.
         for via in ((start[0], *HOME[1:]), (goal[0], *HOME[1:])):
             tucked = [np.array(via, float), np.array((goal[0], *HOME[1:]), float)]
             path = [start, *tucked, goal]
-            if self.is_free(tucked[0], carrying) and all(
-                    self.edge_is_free(a, b, carrying) for a, b in zip(path, path[1:])):
-                return self._shortcut(path, carrying, np.random.default_rng(0))
+            if self.is_free(tucked[0], carried) and all(
+                    self.edge_is_free(a, b, carried) for a, b in zip(path, path[1:])):
+                return self._shortcut(path, carried, np.random.default_rng(0))
         rng = np.random.default_rng(0)
         low, high = np.minimum(start, goal) - 1.5, np.maximum(start, goal) + 1.5
         trees = [([start], [-1]), ([goal], [-1])]
@@ -123,7 +167,7 @@ class Planner:
                 delta = target - nodes[i]
                 distance = np.linalg.norm(delta)
                 new = target if distance <= 0.3 else nodes[i] + delta * 0.3 / distance
-                if not self.edge_is_free(nodes[i], new, carrying):
+                if not self.edge_is_free(nodes[i], new, carried):
                     return None
                 nodes.append(new)
                 parents.append(i)
@@ -152,19 +196,19 @@ class Planner:
                 path = trace(a, len(a[0]) - 1)[::-1] + trace(b, joined)[1:]
                 if a is trees[1]:
                     path.reverse()
-                return self._shortcut(path, carrying, rng)
+                return self._shortcut(path, carried, rng)
         raise PlanningError("No collision-free path to the target was found.")
 
-    def _shortcut(self, path, carrying, rng):
+    def _shortcut(self, path, carried, rng):
         for _ in range(60):
             if len(path) < 3:
                 break
             i, j = sorted(rng.choice(len(path), 2, replace=False))
-            if j - i > 1 and self.edge_is_free(path[i], path[j], carrying):
+            if j - i > 1 and self.edge_is_free(path[i], path[j], carried):
                 path = path[: i + 1] + path[j:]
         return path
 
-    def straight_path(self, start, poses, carrying):
+    def straight_path(self, start, poses, carried):
         """Move the gripper in straight lines through `poses`, or return None if it cannot."""
         path = [start]
         for a, b in zip(poses, poses[1:]):
@@ -173,7 +217,7 @@ class Planner:
                 target = b.copy()
                 target[:3, 3] = a[:3, 3] + (b[:3, 3] - a[:3, 3]) * k / steps
                 q = min(self.robot.solve_ik(target, path[-1]), key=lambda q: np.abs(q - path[-1]).max(), default=None)
-                if q is None or np.abs(q - path[-1]).max() > 0.3 or not self.is_free(q, carrying, reaching=True):
+                if q is None or np.abs(q - path[-1]).max() > 0.3 or not self.is_free(q, carried, reaching=True):
                     return None
                 path.append(q)
         return path
@@ -224,30 +268,36 @@ class Planner:
 
     # --- moving a book ------------------------------------------------------------
 
-    def _ways(self, place, start, roll, taking):
+    def _ways(self, place, start, hold, taking):
         """Ways to take a book from `place` or put one there, as (path in, path out), closest to `start` first."""
-        inward = np.array([math.cos(place.yaw), math.sin(place.yaw), 0])
-        grip = np.asarray(place.position) - (LENGTH / 2 - GRIP) * inward
-        up = np.array([0, 0, 1])
-        pose = lambda position: level_pose(position, place.yaw, roll)
-        empty = [pose(grip - BACK_OFF * inward), pose(grip)]
+        tool = place.pose() @ hold.tool
+        up, back = np.array([0, 0, 1]), tool[:3, :3] @ hold.back
+        pose = lambda offset: translation(offset) @ tool
+        empty = [pose(back), pose(0 * up)]
         if place.rack:
             out = LENGTH + CELL["rack"]["inset"] + FRONT_GAP
-            loaded = [pose(grip - out * inward + LIFT * up), pose(grip + LIFT * up), pose(grip + DROP * up)]
+            loaded = [pose(LIFT * up - out * tool[:3, 0]), pose(LIFT * up), pose(DROP * up)]
         else:
-            loaded = [pose(grip + TABLE_LIFT * up), pose(grip + DROP * up)]
+            loaded = [pose(TABLE_LIFT * up), pose(DROP * up)]
         if taking:
             into, away = empty, [empty[-1], *loaded[-2::-1]]
         else:
-            into, away = loaded, [loaded[-1], pose(grip + DROP * up - BACK_OFF * inward)]
+            into, away = loaded, [loaded[-1], pose(DROP * up + back)]
+        before, after = (None, hold.book) if taking else (hold.book, None)
         solutions = self.robot.solve_ik(into[0], start)
         for q in sorted(solutions, key=lambda q: np.abs(q - start).max()):
-            if not self.is_free(q, not taking, reaching=True):
+            if not self.is_free(q, before, reaching=True):
                 continue
-            path = self.straight_path(q, into, not taking)
-            back = path and self.straight_path(path[-1], away, taking)
-            if back:
-                yield path, back
+            path = self.straight_path(q, into, before)
+            leave = path and self.straight_path(path[-1], away, after)
+            if leave:
+                yield path, leave
+
+    def _touches(self, q, book):
+        """Whether the empty gripper is at `book`."""
+        frame = self.robot.link_frames(q)[-1]
+        points = np.hstack([self.robot.surfaces[5], self.robot.tool[:3, :3] @ ATTACHED + self.robot.tool[:3, 3:]])
+        return book.hit_by(frame[:3, :3] @ points + frame[:3, 3:], TIGHT)
 
     def _start(self, joints):
         """A path from `joints` to where the arm can move freely: it may have been stopped between two shelves."""
@@ -257,9 +307,12 @@ class Planner:
         start = np.clip(start, self.robot.lower, self.robot.upper)
         if self.is_free(start):
             return [start]
+        # Back out the way the fingers or the cup went in. A book they still touch may be ignored for that.
         here = self.robot.tcp(start)
-        for distance in (0.05, 0.1, 0.2, 0.3) if self.is_free(start, reaching=True) else ():
-            path = self.straight_path(start, [here, here @ translation((-distance, 0, 0))], False)
+        backing = Planner(self.robot)
+        backing.books = [book for book in self.books if not self._touches(start, book)]
+        for offset in ((-0.05, 0, 0), (0, 0, 0.06), (-0.1, 0, 0), (-0.2, 0, 0), (-0.3, 0, 0)) if backing.is_free(start, reaching=True) else ():
+            path = backing.straight_path(start, [here, here @ translation(offset)], None)
             if path and self.is_free(path[-1]):
                 return path
         raise PlanningError("The arm is too close to something. Move it clear by hand, or reset the scene.")
@@ -270,49 +323,72 @@ class Planner:
         return [{"name": "home", "points": self.time_path(away[:-1] + self.joint_path(away[-1], HOME)), "gripper": None}]
 
     def move_book(self, joints, take, put, return_home=True):
-        """Plans every stage of moving a book from Place `take` to Place `put`."""
+        """Plans every stage of moving a book from Place `take` to Place `put`.
+
+        The fingers move standing books. If the book lies flat at either end, the suction cup holds it by
+        the cover that is up there. Returns (stages, put): a `put.flat` of "any" becomes "front" or "back".
+        """
         away = self._start(joints)
         start = away[-1]
+        if not take.flat and not put.flat:
+            options = [(FINGERS, put)]
+        else:
+            if take.rack or put.rack:
+                raise PlanningError("A book has to stand before it can go into a rack.", "take")
+            if take.flat and put.flat:
+                raise PlanningError("The robot only turns books between lying and standing.", "put")
+            covers = [take.flat or put.flat] if (take.flat or put.flat) != "any" else ["front", "back"]
+            options = [(CUPS[cover], replace(put, flat=put.flat and cover)) for cover in covers]
 
-        # The book must not end up upside down, so the gripper is the same way up at both ends.
-        grips = [(roll, into, out) for roll in (0.0, math.pi) for into, out in self._ways(take, start, roll, True)]
+        planner = Planner(self.robot)
+        planner.books = [*self.books, *pile_below(take)]
+        planner.touched = book_box(take)
+        before = Planner(self.robot)
+        before.books = [*planner.books, planner.touched]
+        # The book must end up the right way up, so it is held the same way at both ends.
+        grips = [(hold, target, into, out) for holds, target in options for hold in holds
+                 for into, out in planner._ways(take, start, hold, True)]
         if not grips:
-            raise self._trouble(take, start, True)
-        grips.sort(key=lambda grip: np.abs(grip[1][0] - start).max())
-        standing = Planner(self.robot)
-        standing.books = [*self.books, book_box(put)]  # once the book is there
-        blocked = "take"
-        for roll, into, out in grips:
+            raise planner._trouble(take, start, options[0][0], True)
+        grips.sort(key=lambda grip: np.abs(grip[2][0] - start).max())
+        planner.books += pile_below(replace(put, flat=options[0][1].flat))
+        placing, finished = Planner(self.robot), Planner(self.robot)
+        placing.books = planner.books
+        reached = False
+        for hold, target, into, out in grips:
+            placing.touched = book_box(target)
+            finished.books = [*planner.books, placing.touched]  # once the book is there
             try:
-                approach = away[:-1] + self.joint_path(start, into[0])
+                approach = away[:-1] + before.joint_path(start, into[0])
             except PlanningError:
                 continue
-            for lower, back in self._ways(put, out[-1], roll, False):
-                blocked = "way"
+            for lower, back in placing._ways(target, out[-1], hold, False):
+                reached = True
                 try:
-                    carry = self.joint_path(out[-1], lower[0], True)
-                    home = standing.joint_path(back[-1], HOME) if return_home else None
+                    carry = planner.joint_path(out[-1], lower[0], hold.book)
+                    home = finished.joint_path(back[-1], HOME) if return_home else None
                 except PlanningError:
                     continue
-                stages = [("approach", approach, None), ("reach", into, "close"), ("lift", out, None),
-                          ("carry", carry, None), ("insert" if put.rack else "lower", lower, "open"), ("retreat", back, None)]
+                down = "insert" if put.rack else "lay" if put.flat else "stand" if take.flat else "lower"
+                stages = [("approach", approach, None), ("reach", into, hold.actions[0]), ("lift", out, None),
+                          ("carry", carry, None), (down, lower, hold.actions[1]), ("retreat", back, None)]
                 if return_home:
                     stages.append(("home", home, None))
                 return [{"name": name, "points": self.time_path(path), "gripper": gripper}
-                        for name, path, gripper in stages]
-            if blocked == "take":
-                blocked = "put"
-        if blocked == "put":
-            raise self._trouble(put, start, False)
+                        for name, path, gripper in stages], target
+        if not reached:
+            raise planner._trouble(options[0][1], start, options[0][0], False)
         raise PlanningError("The arm can reach both places, but found no collision-free way between them.", "put")
 
-    def _trouble(self, place, start, taking):
+    def _trouble(self, place, start, holds, taking):
         """Why there is no way to `place`, as an exception."""
         target, what = ("take", "book") if taking else ("put", "place for the book")
         alone = Planner(self.robot)
-        if self.books and any(True for roll in (0.0, math.pi) for _ in alone._ways(place, start, roll, taking)):
+        alone.touched = book_box(place)
+        if self.books and any(True for hold in holds for _ in alone._ways(place, start, hold, taking)):
             return PlanningError(f"Another book is too close to the {what} for the gripper to fit.", target)
-        return PlanningError(f"The arm cannot reach the {what}, or not from the spine side.", target)
+        side = ", or not from the spine side" if holds is FINGERS else ""
+        return PlanningError(f"The arm cannot reach the {what}{side}.", target)
 
 
 def near_line(points, a, b, radius):

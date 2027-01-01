@@ -4,8 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import HEIGHT, SPOTS, TABLE
-from server.vision import DICTIONARY, TAG_SIZE, Vision
+from server.cell import CELL, HEIGHT, SPOTS, TABLE, THICKNESS, Place
+from server.vision import COVER_TAG_SIZE, DICTIONARY, TAG_SIZE, Vision
 
 TOP = TABLE["top"] + HEIGHT
 
@@ -27,7 +27,7 @@ def photo(camera, tags, noise=3):
     for tag, (centre, right, up) in tags:
         face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(DICTIONARY, tag, 192), *[24] * 4,
                                   cv2.BORDER_CONSTANT, value=255)
-        half = TAG_SIZE / 2 * 240 / 192
+        half = (COVER_TAG_SIZE if tag > 9 else TAG_SIZE) / 2 * 240 / 192
         world = [np.add(centre, np.multiply(right, u) + np.multiply(up, v))
                  for u, v in ((-half, half), (half, half), (half, -half), (-half, -half))]
         target = ((camera.to_pixels(world) + 0.5) * scale - 0.5).astype(np.float32)
@@ -68,6 +68,28 @@ def test_wrist_camera_reads_the_spine(vision, side):
     spine = (0.07, 0, 0), (0, -side, 0), (0, 0, side)
     (found,) = vision.detect(photo(vision.cameras["wrist"], [(4, spine)]), "wrist")
     assert found["id"] == 4 and "position" not in found
+
+
+@pytest.mark.parametrize("level", range(1, 6))
+@pytest.mark.parametrize("flat, tens, side", [("front", 10, 1), ("back", 20, -1)])
+def test_finds_the_top_of_a_pile(vision, level, flat, tens, side):
+    for x, y, yaw in ((0.63, -0.35, -0.5), (0.75, 0.3, 2.0)):
+        place = Place((x, y, TABLE["top"] + (level - 0.5) * THICKNESS), yaw, flat=flat)
+        book = place.pose()
+        tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, THICKNESS / 2)
+        (found,) = vision.detect(photo(vision.cameras["table"], [(tens + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
+        assert (found["id"], found["flat"], found["level"], found["on_table"]) == (3, flat, level, True)
+        assert math.dist(found["position"], place.position) < 0.002
+        assert abs(math.remainder(found["yaw"] - yaw, 2 * math.pi)) < math.radians(2)
+
+
+def test_one_entry_for_a_book_seen_twice(vision):
+    """A book that lies: its cover, and its top edge, which faces sideways."""
+    place = Place((0.63, -0.3, TABLE["top"] + THICKNESS / 2), 0, flat="front")
+    book = place.pose()
+    cover = (book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, THICKNESS / 2), book[:3, 0], book[:3, 2])
+    (found,) = vision.detect(photo(vision.cameras["table"], [(13, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
+    assert found["flat"] == "front" and found["on_table"]
 
 
 def test_empty_table(vision):

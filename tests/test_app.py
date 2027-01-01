@@ -40,7 +40,7 @@ async def test_plan_home(client):
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
     ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"put": {"slot": 60}}, 400), ({"put": {"slot": "1"}}, 400),
-    ({"put": {"spot": -1}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
+    ({"put": {"spot": -1}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
 async def test_bad_plans(client, change, status):
     response = await client.post("/api/plan", json=PLAN | change)

@@ -3,6 +3,8 @@
 Metres, z up from the floor. The robot stands at the origin, the table is ahead of it (+x), the racks are
 to its left (+y), its right and behind it. A book stands upright. Its yaw is the direction from its spine
 to its opening edge, so the robot, which grips it by the spine, points the gripper that way.
+In a book's own frame x is that direction, z points to its top edge and the front cover faces -y.
+Books may also lie flat, on the table or on top of each other.
 """
 import json
 import math
@@ -18,10 +20,20 @@ TABLE, RACK = CELL["table"], CELL["rack"]
 
 @dataclass(frozen=True)
 class Place:
-    """Where a book stands, or is to stand."""
+    """Where a book is, or is to go."""
     position: tuple  # the book's centre
     yaw: float
     rack: str | None = None  # the name of the rack it is in
+    flat: str | None = None  # "front" or "back", the cover that is up, if it lies flat
+
+    def pose(self):
+        """The book's frame in the world, 4 x 4."""
+        x, up = np.array([math.cos(self.yaw), math.sin(self.yaw), 0]), np.array([0, 0, 1.0])
+        y = {"front": -up, "back": up, None: np.cross(up, x)}[self.flat]
+        t = np.eye(4)
+        t[:3, :3] = np.column_stack([x, y, np.cross(x, y)])
+        t[:3, 3] = self.position
+        return t
 
 
 class Box:
@@ -40,8 +52,20 @@ class Box:
 
 
 def book_box(place):
+    """The space a book takes up. Under one that lies flat there can only be more books, so that counts as well."""
+    if place.flat:
+        half = np.array([LENGTH, HEIGHT, THICKNESS]) / 2
+        return Box(place.position, place.yaw, (*-half[:2], TABLE["top"] - place.position[2]), half)
     half = np.array([LENGTH, THICKNESS, HEIGHT]) / 2
     return Box(place.position, place.yaw, -half, half)
+
+
+def pile_below(place):
+    """What a flat book lies on, as a list of boxes."""
+    if not place.flat or place.position[2] - THICKNESS / 2 < TABLE["top"] + 0.01:
+        return []
+    half = np.array([LENGTH, HEIGHT]) / 2
+    return [Box(place.position, place.yaw, (*-half, TABLE["top"] - place.position[2]), (*half, -THICKNESS / 2))]
 
 
 TABLE_BOX = Box((0, 0, 0), 0, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))

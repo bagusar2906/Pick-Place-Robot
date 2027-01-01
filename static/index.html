@@ -30,12 +30,15 @@
   </main>
   <aside>
     <h1>Book-shelving robot</h1>
-    <p class="hint">A UR5e moves books between the table and three racks, and finds them by their ArUco tags. Drag a book to move it on the table. Drag anywhere else to look around.</p>
+    <p class="hint">A UR5e moves books between piles on the table and three racks, and finds them by their ArUco tags. A suction cup stands them up and lays them down. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
 
     <h2>Books</h2>
     <ul id="seen"></ul>
     <label class="choice"><span>Put books in</span>
       <select id="rack"><option value="">any rack</option></select>
+    </label>
+    <label class="choice"><span>Leave books on the table</span>
+      <select id="table-mode"><option value="pile">in piles</option><option value="stand">standing</option></select>
     </label>
     <div class="row" id="moves">
       <button id="to-racks" class="primary" disabled>All to racks</button>
