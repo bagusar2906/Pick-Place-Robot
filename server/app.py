@@ -1,0 +1,198 @@
+"""Web server: serves the page, plans motions, and runs the messaging demo.
+
+    python -m server.app [--host 127.0.0.1] [--port 8080]
+"""
+import argparse
+import asyncio
+import itertools
+import json
+import logging
+import math
+import random
+from urllib.parse import urlsplit
+
+from aiohttp import WSMsgType, web
+from aiohttp.web_fileresponse import CONTENT_TYPES
+
+from .kinematics import ROBOT_FILE
+from .planner import Planner, PlanningError
+
+STATIC = ROBOT_FILE.parents[2]
+POSE_TIMEOUT = 2.0
+log = logging.getLogger("server")
+
+# Windows can map these to text/plain in its registry, and browsers then refuse to run them.
+for extension, mime in {".js": "text/javascript", ".mjs": "text/javascript", ".glb": "model/gltf-binary"}.items():
+    CONTENT_TYPES.add_type(mime, extension)
+
+PLANNER = web.AppKey("planner", Planner)
+SOCKETS = web.AppKey("sockets", dict)
+IDS = web.AppKey("ids", itertools.count)
+
+
+def error(status, message):
+    return web.json_response({"error": message}, status=status)
+
+
+def numbers(value, count, name):
+    if (not isinstance(value, list) or len(value) != count
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in value)):
+        raise ValueError(f"{name} must be a list of {count} finite numbers")
+    return [float(v) for v in value]
+
+
+async def read_json(request):
+    # Requiring the JSON content type stops other web sites from posting here through the user's browser.
+    if request.content_type != "application/json":
+        raise ValueError("send JSON with Content-Type: application/json")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("the body must be a JSON object")
+    return body
+
+
+# --- pick and place -------------------------------------------------------------------
+
+async def plan(request):
+    try:
+        body = await read_json(request)
+        joints = numbers(body.get("joints"), 6, "joints")
+        pick = numbers(body.get("pick"), 3, "pick")
+        place = numbers(body.get("place"), 3, "place")
+        pick_yaw, place_yaw = numbers([body.get("pick_yaw", 0), body.get("place_yaw", 0)], 2, "yaws")
+    except ValueError as e:
+        return error(400, str(e))
+    try:
+        stages = await asyncio.to_thread(
+            request.app[PLANNER].pick_and_place, joints, pick, pick_yaw, place, place_yaw, body.get("gentle") is True)
+    except PlanningError as e:
+        log.info("No plan: %s", e)
+        return error(422, str(e))
+    log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
+    return web.json_response({"stages": stages})
+
+
+# --- messaging demo -------------------------------------------------------------------
+# page -> server   {"type": "pose", "position", "rotation"}            the cube reports where it is
+#                  {"type": "next_position", "position"}               the cube asks where to go
+#                  {"type": "object_pose", "id", "found", "pose"}      reply to get_object_pose
+# server -> page   {"type": "color", "rgb"}
+#                  {"type": "destination", "position"}
+#                  {"type": "get_object_pose", "id", "name"}
+
+async def messages(request):
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        return error(403, "cross-origin connections are not allowed")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024)
+    await ws.prepare(request)
+    pending = {}  # request id -> future, for questions this page still has to answer
+    sockets = request.app[SOCKETS]
+    sockets[ws] = pending
+    try:
+        async for message in ws:
+            if message.type != WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(message.data)
+                kind = data["type"]
+                if kind == "pose":
+                    log.info("Cube rotation: %s", numbers(data["rotation"], 4, "rotation"))
+                elif kind == "next_position":
+                    _, _, z = numbers(data["position"], 3, "position")
+                    await ws.send_json({"type": "destination",
+                                        "position": [random.uniform(-4, 4), random.uniform(-4, 4), z]})
+                elif kind == "object_pose":
+                    future = pending.get(data["id"])
+                    if future and not future.done():
+                        future.set_result(data)
+                else:
+                    raise ValueError(f"unknown message type {kind!r}")
+            except (ValueError, KeyError, TypeError) as e:
+                await ws.send_json({"type": "error", "message": f"Bad message: {e}"})
+    finally:
+        del sockets[ws]
+        for future in pending.values():
+            future.cancel()
+    return ws
+
+
+async def color(request):
+    """Recolour the cube on every connected page. Without "rgb" the colour is random."""
+    try:
+        body = await read_json(request)
+        rgb = body.get("rgb") or [random.randint(0, 255) for _ in range(3)]
+        rgb = [int(v) for v in numbers(rgb, 3, "rgb")]
+        if not all(0 <= v <= 255 for v in rgb):
+            raise ValueError("rgb values must be between 0 and 255")
+    except ValueError as e:
+        return error(400, str(e))
+    sockets = list(request.app[SOCKETS])
+    await asyncio.gather(*(ws.send_json({"type": "color", "rgb": rgb}) for ws in sockets), return_exceptions=True)
+    return web.json_response({"rgb": rgb, "pages": len(sockets)})
+
+
+async def object_pose(request):
+    """Ask the most recently opened page where one of its objects is."""
+    sockets = request.app[SOCKETS]
+    if not sockets:
+        return error(503, "no page is connected")
+    ws, pending = list(sockets.items())[-1]
+    request_id = next(request.app[IDS])
+    pending[request_id] = asyncio.get_running_loop().create_future()
+    try:
+        await ws.send_json({"type": "get_object_pose", "id": request_id, "name": request.match_info["name"]})
+        reply = await asyncio.wait_for(pending[request_id], POSE_TIMEOUT)
+    except (TimeoutError, asyncio.CancelledError, ConnectionError):
+        return error(504, "the page did not answer")
+    finally:
+        pending.pop(request_id, None)
+    if not reply.get("found"):
+        return error(404, "the page has no object with that name")
+    return web.json_response(reply.get("pose"))
+
+
+# --- app ------------------------------------------------------------------------------
+
+def page(name):
+    async def handler(_):
+        return web.FileResponse(STATIC / name)
+    return handler
+
+
+@web.middleware
+async def no_stale_files(request, handler):
+    response = await handler(request)
+    response.headers.setdefault("Cache-Control", "no-cache")  # revalidate, so edits show up on reload
+    return response
+
+
+def create_app():
+    app = web.Application(middlewares=[no_stale_files])
+    app[PLANNER] = Planner()
+    app[SOCKETS] = {}
+    app[IDS] = itertools.count(1)
+    app.add_routes([
+        web.get("/", page("index.html")),
+        web.get("/messaging", page("messaging.html")),
+        web.post("/api/plan", plan),
+        web.post("/api/color", color),
+        web.get("/api/objects/{name}/pose", object_pose),
+        web.get("/ws", messages),
+        web.static("/static", STATIC),
+    ])
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    web.run_app(create_app(), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

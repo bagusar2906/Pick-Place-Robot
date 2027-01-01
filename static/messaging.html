@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Messaging demo</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="importmap">
+    { "imports": {
+      "three": "/static/vendor/three/build/three.module.js",
+      "three/addons/": "/static/vendor/three/addons/",
+      "rapier": "/static/vendor/rapier/rapier.mjs"
+    } }
+  </script>
+  <script type="module" src="/static/js/messaging.js"></script>
+</head>
+<body>
+  <main id="view" aria-label="3D view of a cube on a floor"></main>
+  <aside>
+    <h1>Messaging demo</h1>
+    <p class="hint">How the page and the Python server talk over one WebSocket.</p>
+    <div id="status" role="status">Connecting…</div>
+
+    <h2>Page to server</h2>
+    <label class="check"><input id="publish" type="checkbox"> Turn the cube at random and report its pose every 0.5 s</label>
+
+    <h2>Ask the server</h2>
+    <label class="check"><input id="wander" type="checkbox"> Ask for a new destination each time the cube arrives</label>
+
+    <h2>Server to page</h2>
+    <p class="hint">Recolours the cube on every open page.</p>
+    <button id="color">Send a random colour</button>
+
+    <h2>The server asks the page</h2>
+    <p class="hint">Any program can ask where the cube is:</p>
+    <pre><code>curl http://<span id="host"></span>/api/objects/Cube/pose</code></pre>
+    <button id="ask">Ask now</button>
+
+    <h2>Messages</h2>
+    <div id="log"></div>
+    <p class="hint" style="margin-top:24px"><a href="/">Pick and place</a></p>
+  </aside>
+</body>
+</html>
