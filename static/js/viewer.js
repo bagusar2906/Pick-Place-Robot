@@ -4,7 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const FLOOR = 0x5664a0;
 
-export function createViewer(container, { eye, target, extent }) {
+export function createViewer(container, { eye, target, extent, light = [-0.9, 0.7, 2] }) {
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
@@ -26,7 +26,7 @@ export function createViewer(container, { eye, target, extent }) {
 
   scene.add(new THREE.HemisphereLight(0xffffff, 0x8f96b8, 1.6));
   const sun = new THREE.DirectionalLight(0xfff4d6, 2.4);
-  sun.position.set(-0.9, 0.7, 2).multiplyScalar(extent * 2).add(controls.target);
+  sun.position.set(...light).multiplyScalar(extent * 2).add(controls.target);
   sun.target.position.copy(controls.target);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);

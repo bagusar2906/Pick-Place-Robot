@@ -4,8 +4,10 @@ import cv2
 import numpy as np
 import pytest
 
-from server.planner import CUBE_HALF, TABLE_TOP
-from server.vision import DICTIONARY, Vision
+from server.cell import HEIGHT, SPOTS, TABLE
+from server.vision import DICTIONARY, TAG_SIZE, Vision
+
+TOP = TABLE["top"] + HEIGHT
 
 
 @pytest.fixture(scope="module")
@@ -13,17 +15,20 @@ def vision():
     return Vision()
 
 
-def photo(camera, cubes, lift=0.0, noise=3):
-    """A camera image of the cubes' top faces, given as (tag, x, y, yaw)."""
+def flat(x, y, yaw, height=TOP):
+    """A tag's centre and the directions of its right and its top, for one lying flat."""
+    return (x, y, height), (math.cos(yaw), math.sin(yaw), 0), (-math.sin(yaw), math.cos(yaw), 0)
+
+
+def photo(camera, tags, noise=3):
+    """A camera image of tags, given as (tag, (centre, right, top))."""
     scale = 2  # drawn larger and shrunk, for smooth edges
     image = np.full((camera.size[1] * scale, camera.size[0] * scale), 190, np.uint8)
-    for tag, x, y, yaw in cubes:
+    for tag, (centre, right, up) in tags:
         face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(DICTIONARY, tag, 192), *[24] * 4,
                                   cv2.BORDER_CONSTANT, value=255)
-        half = camera.tag_size / 2 * 240 / 192
-        c, s = math.cos(yaw), math.sin(yaw)
-        top = TABLE_TOP + 2 * CUBE_HALF + lift
-        world = [(x + c * u - s * v, y + s * u + c * v, top)
+        half = TAG_SIZE / 2 * 240 / 192
+        world = [np.add(centre, np.multiply(right, u) + np.multiply(up, v))
                  for u, v in ((-half, half), (half, half), (half, -half), (-half, -half))]
         target = ((camera.to_pixels(world) + 0.5) * scale - 0.5).astype(np.float32)
         source = np.float32([(-0.5, -0.5), (239.5, -0.5), (239.5, 239.5), (-0.5, 239.5)])
@@ -37,27 +42,36 @@ def photo(camera, cubes, lift=0.0, noise=3):
 
 
 def test_pixels_and_planes_are_inverse(vision):
-    points = np.array([[0.1, 0.2, 0.65], [-0.3, -0.1, 0.65]])
-    assert np.allclose(vision.camera.to_plane(vision.camera.to_pixels(points), 0.65), points)
+    camera = vision.cameras["table"]
+    points = np.array([[0.7, 0.2, 0.65], [0.9, -0.1, 0.65]])
+    assert np.allclose(camera.to_plane(camera.to_pixels(points), 0.65), points)
 
 
-def test_finds_every_cube(vision):
-    cubes = [(1, -0.157, -0.216, 0.0), (2, -0.25, 0.12, 0.6), (3, 0.1, -0.28, -2.5)]
-    found = vision.detect(photo(vision.camera, cubes))
-    assert [d["name"] for d in found] == ["SAMPLE-001", "SAMPLE-002", "SAMPLE-003"]
-    for detection, (_, x, y, yaw) in zip(found, cubes):
-        assert math.dist(detection["position"][:2], (x, y)) < 0.001
-        assert abs(math.remainder(detection["yaw"] - yaw, 2 * math.pi)) < math.radians(3)
+def test_finds_every_book(vision):
+    books = [(i + 1, spot.position[0], spot.position[1], spot.yaw + 0.1 * i) for i, spot in enumerate(SPOTS)]
+    found = vision.detect(photo(vision.cameras["table"], [(tag, flat(*at)) for tag, *at in books]))
+    assert [d["name"] for d in found] == [f"BOOK-00{i}" for i in range(1, 6)]
+    for detection, (_, x, y, yaw) in zip(found, books):
+        assert math.dist(detection["position"], (x, y, TABLE["top"] + HEIGHT / 2)) < 0.001
+        assert abs(math.remainder(detection["yaw"] - yaw, 2 * math.pi)) < math.radians(2)
         assert detection["on_table"]
 
 
-def test_notices_a_cube_that_is_not_on_the_table(vision):
-    (detection,) = vision.detect(photo(vision.camera, [(1, -0.15, -0.1, 0)], lift=0.2))
-    assert not detection["on_table"]
+@pytest.mark.parametrize("at", [flat(0.75, 0, 0, TOP + 0.15), flat(0.45, 0, 0)])
+def test_notices_a_book_that_is_not_standing_on_the_table(vision, at):
+    (found,) = vision.detect(photo(vision.cameras["table"], [(1, at)]))
+    assert not found["on_table"]
+
+
+@pytest.mark.parametrize("side", [1, -1])  # the gripper may be either way up
+def test_wrist_camera_reads_the_spine(vision, side):
+    spine = (0.07, 0, 0), (0, -side, 0), (0, 0, side)
+    (found,) = vision.detect(photo(vision.cameras["wrist"], [(4, spine)]), "wrist")
+    assert found["id"] == 4 and "position" not in found
 
 
 def test_empty_table(vision):
-    assert vision.detect(photo(vision.camera, [])) == []
+    assert vision.detect(photo(vision.cameras["table"], [])) == []
 
 
 @pytest.mark.parametrize("data", [b"", b"not an image", cv2.imencode(".png", np.zeros((4, 4), np.uint8))[1].tobytes()])

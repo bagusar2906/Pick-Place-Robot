@@ -1,76 +1,75 @@
-// The arm as a tree of three.js objects, built from robot.json.
+// The arm with its gripper as a tree of three.js objects, built from robot.json and robot.glb.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 
-const BASE = '/static/assets/niryo_one/';
+const BASE = '/static/assets/ur5e/';
 
-export async function loadRobot() {
+export async function loadRobot(height) {
   const response = await fetch(`${BASE}robot.json`);
   if (!response.ok) throw new Error('robot.json could not be loaded');
-  const data = await response.json();
-  const loader = new GLTFLoader().setPath(BASE);
-  const links = {};
-  await Promise.all(Object.entries(data.links).map(async ([name, { mesh }]) => {
-    links[name] = new THREE.Group();
-    links[name].name = name;
-    if (!mesh) return;
-    const model = (await loader.loadAsync(mesh)).scene;
-    model.traverse((node) => {
-      if (!node.isMesh) return;
-      node.castShadow = node.receiveShadow = true;
-      node.material.roughness = 0.55;
-      node.material.metalness = 0.1;
-    });
-    links[name].add(model);
-  }));
-  return new Robot(data, links);
+  const [data, model] = await Promise.all([response.json(), new GLTFLoader().loadAsync(`${BASE}robot.glb`)]);
+  return new Robot(data, model.scene, height);
 }
 
+const toMatrix = (rows) => new THREE.Matrix4().set(...rows.flat());
+
 class Robot {
-  constructor(data, links) {
-    this.links = links;
-    this.hulls = Object.fromEntries(
-      Object.entries(data.links).filter(([, link]) => link.hull)
-        .map(([name, link]) => [name, link.hull.map((p) => new THREE.Vector3(...p))]));
-    this.joints = {};
-    for (const joint of data.joints) {
-      const link = links[joint.child];
-      link.position.set(...joint.xyz);
-      link.rotation.set(...joint.rpy, 'ZYX');
-      links[joint.parent].add(link);
-      this.joints[joint.name] = { ...joint, link, origin: link.position.clone(), rest: link.quaternion.clone(), value: 0 };
+  constructor(data, model, height) {
+    this.root = new THREE.Group();
+    this.root.position.z = height;
+    this.links = {};
+    this.hulls = {};
+    this.arm = [];       // the six joints, from the foot up
+    this.fingers = [];   // joints that turn with the gripper
+    for (const { name, parent, matrix, joint, hull } of data.links) {
+      const link = model.getObjectByName(name);
+      link.traverse((node) => {
+        if (!node.isMesh) return;
+        node.geometry = toCreasedNormals(node.geometry, 0.6);
+        node.castShadow = node.receiveShadow = true;
+      });
+      link.matrixAutoUpdate = false;
+      link.matrix.copy(toMatrix(matrix));
+      (parent ? this.links[parent] : this.root).add(link);
+      this.links[name] = link;
+      this.hulls[name] = hull.map((p) => new THREE.Vector3(...p));
+      if (!joint) continue;
+      const entry = {
+        ...joint, link, value: 0, rest: link.matrix.clone(),
+        axis: new THREE.Vector3(...joint.axis), pivot: new THREE.Vector3(...(joint.pivot ?? [0, 0, 0])),
+      };
+      (joint.gripper ? this.fingers : this.arm).push(entry);
     }
-    this.root = links.world;
-    this.arm = data.arm_joints.map((name) => this.joints[name]);
     this.tcp = new THREE.Group();
-    this.tcp.position.set(...data.tcp.xyz);
-    links[data.tcp.link].add(this.tcp);
-    this.root.updateMatrixWorld(true);
+    this.tcp.applyMatrix4(toMatrix(data.tcp.matrix));
+    this.links[data.tcp.link].add(this.tcp);
+    this.grip = 0;
   }
 
   get angles() { return this.arm.map((joint) => joint.value); }
 
   setJoint(joint, value) {
     joint.value = value;
-    const axis = new THREE.Vector3(...joint.axis);
-    if (joint.type === 'revolute') {
-      joint.link.quaternion.copy(joint.rest).multiply(new THREE.Quaternion().setFromAxisAngle(axis, value));
-    } else {
-      joint.link.position.copy(joint.origin).add(axis.multiplyScalar(value).applyQuaternion(joint.rest));
-    }
+    const turn = new THREE.Matrix4().makeRotationAxis(joint.axis, value);
+    const back = joint.pivot.clone().negate();
+    joint.link.matrix.copy(joint.rest).multiply(turn.premultiply(new THREE.Matrix4().setPosition(joint.pivot)))
+      .multiply(new THREE.Matrix4().setPosition(back));
+    joint.link.matrixWorldNeedsUpdate = true;
   }
 
   setAngles(values) { this.arm.forEach((joint, i) => this.setJoint(joint, values[i])); }
 
-  /** Height of the lowest point of the moving links. */
-  lowestPoint() {
+  /** Turns the fingers' linkage: 0 is wide open. */
+  setGrip(angle) {
+    this.grip = angle;
+    for (const joint of this.fingers) this.setJoint(joint, joint.gripper * angle);
+  }
+
+  /** Corners of every moving link, in the world. */
+  corners() {
     this.root.updateMatrixWorld(true);
-    let lowest = Infinity;
-    const point = new THREE.Vector3();
-    for (const [name, hull] of Object.entries(this.hulls)) {
-      if (name === 'base_link') continue;
-      for (const corner of hull) lowest = Math.min(lowest, point.copy(corner).applyMatrix4(this.links[name].matrixWorld).z);
-    }
-    return lowest;
+    return Object.entries(this.hulls).flatMap(([name, hull]) => (
+      name === 'base' ? [] : hull.map((corner) => corner.clone().applyMatrix4(this.links[name].matrixWorld))));
   }
 }

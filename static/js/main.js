@@ -1,142 +1,100 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { loadRobot } from './robot.js';
-import { createOverheadCamera } from './camera.js';
-import { createSimulation, TABLE_TOP, TABLE_RADIUS, CUBE_HALF } from './simulation.js';
+import { createCameras } from './camera.js';
+import { loadCell, makeBook, makePedestal, makeRack, makeTable, standRack } from './cell.js';
+import { createSimulation } from './simulation.js';
 import { createViewer } from './viewer.js';
 
-const STATE_COLORS = { outside: 0xff0000, floating: 0xffe600, placed: 0x00e040 };
 const STAGE_NAMES = {
-  pre_grasp: 'Move above the cube', grasp: 'Reach down and grip', pick_up: 'Lift',
-  place: 'Carry to the tray', lower: 'Lower', retreat: 'Back off', home: 'Return',
+  approach: 'Move to the book', reach: 'Reach in and grip', lift: 'Take it out', carry: 'Carry',
+  insert: 'Put on the shelf', lower: 'Put on the table', retreat: 'Back off', home: 'Return',
 };
-const SIDE_COLORS = { 1: 0xe4572e, 2: 0x2e86ab, 3: 0xf2b134 };
-const INNER_RADIUS = 0.13, OUTER_RADIUS = TABLE_RADIUS - 0.03;  // where things may be put on the table
+const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [2, 3, 1, 4];  // the easiest to see come first
+const SPOT_GAP = 0.17;  // m between a free spot on the table and the next book
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
-const viewer = createViewer($('view'), { eye: [-0.85, -0.15, 1.45], target: [0, 0, 0.72], extent: 0.8 });
+const viewer = createViewer($('view'), { eye: [2.35, -1.15, 2.3], target: [0, 0.05, 0.72], extent: 1.7, light: [1.1, -0.5, 1.7] });
 
 function setStatus(text, bad = false) {
   $('status').textContent = text;
   $('status').classList.toggle('bad', bad);
 }
 
-async function loadTable() {
-  const table = (await new GLTFLoader().loadAsync('/static/assets/table.glb')).scene;
-  const material = new THREE.MeshStandardMaterial({ color: 0xc9c5ba, roughness: 0.4 });
-  table.traverse((node) => {
-    if (node.isMesh) Object.assign(node, { material, castShadow: true, receiveShadow: true });
-  });
-  return table;
-}
-
-async function makeCube({ id }) {
-  const tag = await new THREE.TextureLoader().loadAsync(`/static/assets/tag${id}.png`);
-  tag.colorSpace = THREE.SRGBColorSpace;
-  tag.anisotropy = 8;
-  const side = new THREE.MeshStandardMaterial({ color: SIDE_COLORS[id], roughness: 0.6 });
-  const top = new THREE.MeshStandardMaterial({ map: tag, roughness: 0.8 });
-  const size = 2 * CUBE_HALF;
-  // The fifth face is +z, the top.
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), [side, side, side, side, top, side]);
-  mesh.castShadow = mesh.receiveShadow = true;
-  return mesh;
-}
-
 async function main() {
-  const [robot, table] = await Promise.all([loadRobot(), loadTable()]);
-  const sim = await createSimulation(robot);
-  await Promise.all(sim.cubes.map(async (cube) => cube.object.add(await makeCube(cube))));
-  const slotGeometry = new THREE.BoxGeometry(0.05, 0.05, 0.02);
-  const slotMeshes = sim.slots().map(() => new THREE.Mesh(
-    slotGeometry, new THREE.MeshStandardMaterial({ transparent: true, opacity: 100 / 255, depthWrite: false })));
-  viewer.scene.add(table, robot.root, ...sim.cubes.map((cube) => cube.object), ...slotMeshes);
-  const eye = await createOverheadCamera(viewer, document.querySelector('#camera canvas'));
-  Object.assign(window, { sim, eye });  // handy in the browser console
+  const cell = await loadCell();
+  const robot = await loadRobot(cell.robot.height);
+  const sim = await createSimulation(robot, cell);
+  await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
+  viewer.scene.add(
+    robot.root, makePedestal(cell.robot), makeTable(cell.table), ...sim.books.map((book) => book.object),
+    ...cell.rack.sides.map((side) => standRack(makeRack(cell.rack), cell.rack, side)));
+  const cameras = await createCameras(viewer, robot.tcp, { table: $('table-camera'), wrist: $('wrist-camera') });
+  const shelved = new Map();  // slot index -> id of the book the wrist camera last saw there
+  Object.assign(window, { sim, cameras, shelved });  // handy in the browser console
 
-  let job = null;  // the running pick, or sequence of picks: { stopped }
+  let job = null;  // the running move, or sequence of moves: { stopped }
   const busy = () => job !== null;
+  const nameOf = (id) => sim.books.find((book) => book.id === id)?.name ?? `tag ${id}`;
+  const describe = ({ rack, shelf, place }) => `${rack} rack, shelf ${shelf}, place ${place}`;
+  const slotWith = (id) => [...shelved].find(([, other]) => other === id)?.[0];
 
-  // --- positions ------------------------------------------------------------------
+  // --- moving books by hand ---------------------------------------------------------
 
-  /** Nearest spot on the table that is clear of the robot's base and the table edge. */
-  function onTable(x, y) {
-    const distance = Math.hypot(x, y);
-    if (distance < 1e-6) return { x: INNER_RADIUS, y: 0 };
-    const scale = THREE.MathUtils.clamp(distance, INNER_RADIUS, OUTER_RADIUS) / distance;
-    return { x: x * scale, y: y * scale };
-  }
-  const cubeMover = (cube) => (x, y, turn = cube.turn) => cube.moveTo({ ...onTable(x, y), turn });
-  function moveTray(x, y) {
-    const fits = sim.slots({ x, y }).every((slot) => {
-      const distance = Math.hypot(slot.x, slot.y);
-      return distance >= INNER_RADIUS && distance <= OUTER_RADIUS;
-    });
-    if (fits) Object.assign(sim.tray, { x, y });
-  }
-
-  const things = [
-    ...sim.cubes.map((cube) => ({
-      name: cube.name, move: cubeMover(cube), held: () => sim.isHeld(cube),
-      read: () => [cube.object.position.x * 100, cube.object.position.y * 100, cube.turn * DEGREES],
-    })),
-    { name: 'Tray', move: moveTray, held: () => false, read: () => [sim.tray.x * 100, sim.tray.y * 100] },
-  ];
-  for (const thing of things) {
+  const rows = sim.books.map((book) => {
     const label = document.createElement('span');
-    label.textContent = thing.name;
-    thing.inputs = thing.read().map((_, i) => {
+    label.textContent = book.name;
+    const inputs = ['x in centimetres', 'y in centimetres', 'rotation in degrees'].map((what, i) => {
       const input = document.createElement('input');
       Object.assign(input, { type: 'number', step: i === 2 ? 5 : 1 });
-      input.setAttribute('aria-label', `${thing.name} ${['x in centimetres', 'y in centimetres', 'rotation in degrees'][i]}`);
+      input.setAttribute('aria-label', `${book.name} ${what}`);
       input.addEventListener('change', () => {
-        if (busy() || thing.held()) return;
-        const [x, y, turn] = thing.inputs.map((field) => field.valueAsNumber || 0);
-        thing.move(x / 100, y / 100, turn / DEGREES);
+        if (busy() || sim.isHeld(book)) return;
+        const [x, y, turn] = inputs.map((field) => field.valueAsNumber || 0);
+        sim.moveBook(book, { x: x / 100, y: y / 100, turn: turn / DEGREES });
       });
       return input;
     });
-    if (thing.inputs.length === 2) thing.inputs[1].style.gridColumn = '3 / 4';
-    $('fields').append(label, ...thing.inputs);
-  }
+    $('fields').append(label, ...inputs);
+    return { book, inputs };
+  });
 
   const raycaster = new THREE.Raycaster();
-  const tablePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -(TABLE_TOP + CUBE_HALF));
   let drag = null;
   function aim(event) {
     const box = viewer.canvas.getBoundingClientRect();
     raycaster.setFromCamera(new THREE.Vector2(
       ((event.clientX - box.left) / box.width) * 2 - 1, 1 - ((event.clientY - box.top) / box.height) * 2), viewer.camera);
   }
-  /** What the pointer could drag: { move, from }, or null. */
-  function pointed() {
+  function pointedBook() {
     if (busy()) return null;
-    const hit = raycaster.intersectObjects([robot.root, ...sim.cubes.map((c) => c.object), ...slotMeshes])[0]?.object;
-    if (slotMeshes.includes(hit)) return { move: moveTray, from: sim.tray };
-    const cube = sim.cubes.find((c) => c.object === hit?.parent);
-    return cube && !sim.isHeld(cube) ? { move: cubeMover(cube), from: cube.object.position } : null;
+    const hit = raycaster.intersectObjects([robot.root, ...sim.books.map((book) => book.object)])[0]?.object;
+    const book = sim.books.find(({ object }) => object === hit?.parent?.parent);
+    return book && !sim.isHeld(book) ? book : null;
   }
   // Capture phase, so that this runs before the orbit controls see the event.
   viewer.canvas.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     aim(event);
-    const thing = pointed();
-    const start = raycaster.ray.intersectPlane(tablePlane, new THREE.Vector3());
-    if (!thing || !start) return;
-    drag = { move: thing.move, dx: thing.from.x - start.x, dy: thing.from.y - start.y };
+    const book = pointedBook();
+    if (!book) return;
+    const from = book.object.position;
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -from.z);
+    const start = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+    if (!start) return;
+    drag = { book, plane, dx: from.x - start.x, dy: from.y - start.y, turn: book.turn };
     viewer.controls.enabled = false;
     viewer.canvas.setPointerCapture(event.pointerId);
   }, true);
   viewer.canvas.addEventListener('pointermove', (event) => {
     aim(event);
     if (!drag) {
-      viewer.canvas.style.cursor = event.buttons === 0 && pointed() ? 'grab' : '';
+      viewer.canvas.style.cursor = event.buttons === 0 && pointedBook() ? 'grab' : '';
       return;
     }
     viewer.canvas.style.cursor = 'grabbing';
-    const point = raycaster.ray.intersectPlane(tablePlane, new THREE.Vector3());
-    if (point && !busy()) drag.move(point.x + drag.dx, point.y + drag.dy);
+    const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3());
+    if (point && !busy()) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
   });
   for (const type of ['pointerup', 'pointercancel']) {
     viewer.canvas.addEventListener(type, () => { drag = null; viewer.controls.enabled = true; });
@@ -154,7 +112,7 @@ async function main() {
     slider.addEventListener('input', () => {
       if (busy()) return;
       if (sim.jog(i, slider.value / DEGREES)) setStatus('Moving the arm by hand.');
-      else setStatus('That would push the arm into the table.', true);
+      else setStatus('That would push the arm into something.', true);
     });
     $('joints').append(row);
     return { joint, slider, output };
@@ -162,59 +120,40 @@ async function main() {
   $('gripper').addEventListener('click', () => sim.setGripper(!sim.gripperClosed));
   $('reset').addEventListener('click', () => {
     sim.reset();
+    shelved.clear();
     $('stages').replaceChildren();
     setStatus('Ready.');
   });
 
-  // --- pick and place -------------------------------------------------------------
-  // Picking uses only what the camera saw. The simulator's own positions serve to show the error.
+  // --- moving books ---------------------------------------------------------------
+  // The robot uses only what its cameras saw, and its own list of what it put where.
+  // The simulator's own positions serve to show the error.
 
   sim.onStage = (index) => [...$('stages').children].forEach((item, i) => {
-    item.className = i < index ? 'done' : i === index ? 'active' : '';
+    const at = index + (sim.firstStage ?? 0);
+    item.className = i < at ? 'done' : i === at ? 'active' : '';
   });
 
-  const near = (a, b, distance) => Math.hypot(a[0] - b[0], a[1] - b[1]) < distance;
-  const inTray = (detection) => sim.slots().some((slot) => near(detection.position, slot.toArray(), 0.025));
+  const place = ({ x, y, z, turn }) => ({ position: [x, y, z], yaw: turn });
+  const isHome = () => robot.angles.every((angle, i) => Math.abs(angle - cell.robot.home[i]) < 0.01);
 
-  const SWING = Array.from({ length: 49 }, (_, i) => (
-    { t: i * 0.05, q: [(1 - Math.cos((Math.PI * i) / 48)) * (Math.PI / 4), 0, 0, 0, 0, 0] }));
-
-  /** Every cube the camera can find. If some are hidden behind the parked arm, it swings aside for a second look. */
-  async function survey(current) {
-    const look = async () => {
-      const seen = await eye.look();
-      if (eye.error) throw new Error(eye.error);
-      return seen;
-    };
-    const seen = await look();
-    const parked = robot.angles.every((angle) => Math.abs(angle) < 0.01);
-    if (seen.length >= sim.cubes.length || !parked || current.stopped) return seen;
-    setStatus('Some cubes are hidden. Looking again with the arm aside…');
-    $('stages').replaceChildren();
-    await sim.play([{ name: 'aside', points: SWING, gripper: null }]);
-    const more = current.stopped ? [] : await look();
-    return [...seen, ...more.filter((d) => !seen.some((other) => other.id === d.id))];
+  async function look(camera) {
+    const seen = await camera.look();
+    if (camera.error) throw new Error(camera.error);
+    return seen;
   }
 
-  async function requestPlan(cube, slot, others) {
+  async function requestPlan(body) {
     const response = await fetch('/api/plan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        joints: robot.angles,
-        pick: cube.position, pick_yaw: cube.yaw,
-        place: [slot.x, slot.y, TABLE_TOP + CUBE_HALF], place_yaw: 0,
-        obstacles: others.map((other) => other.position.slice(0, 2)),
-        gentle: true, return_home: true,
-      }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ joints: robot.angles, ...body }),
     }).catch(() => { throw new Error('The server is not answering. Is it still running?'); });
-    const body = await response.json().catch(() => ({}));
+    const reply = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(body.error ?? `The server failed (${response.status}).`);
-      error.noMotion = response.status === 422;
-      throw error;
+      const error = new Error(reply.error ?? `The server failed (${response.status}).`);
+      throw Object.assign(error, { noMotion: response.status === 422, target: reply.target });
     }
-    return body.stages;
+    return reply.stages;
   }
 
   function showStages(stages) {
@@ -227,30 +166,101 @@ async function main() {
     }));
   }
 
-  /** Plans and moves one of the cubes seen to a free slot, then checks with the camera. Throws with a message if it cannot. */
-  async function pick(id, seen, current) {
-    const name = `SAMPLE-${String(id).padStart(3, '0')}`;
-    const cube = seen.find((d) => d.id === id);
-    if (!cube) throw new Error(`The camera does not see ${name}.`);
-    if (!cube.on_table) throw new Error(`${name} is not lying on the table.`);
-    const others = seen.filter((d) => d !== cube);
-    const slot = sim.slots().find((s) => !seen.some((d) => near(d.position, s.toArray(), 0.04)));
-    if (!slot) throw new Error('The tray has no free slot.');
-    setStatus(`Planning for ${name}…`);
-    const stages = await requestPlan(cube, slot, others);
+  /** Plays stages `from` to `to`. Returns false if stopped. */
+  async function play(stages, from, to, current) {
+    sim.firstStage = from;
+    return !current.stopped && await sim.play(stages.slice(from, to)) === 'finished' && !current.stopped;
+  }
+
+  const othersThan = (id, seen) => [
+    ...seen.filter((book) => book.id !== id && book.on_table).map(({ position, yaw }) => ({ position, yaw })),
+    ...[...shelved].filter(([, other]) => other !== id).map(([slot]) => ({ slot })),
+  ];
+
+  async function goHome(seen, current) {
+    const stages = await requestPlan({ others: othersThan(null, seen) });
     if (current.stopped) return;
     showStages(stages);
-    setStatus(`Moving ${name}.`);
-    if (await sim.play(stages) === 'stopped') return;
-    const after = (await survey(current)).find((d) => d.id === id);
-    if (current.stopped) return;
-    if (!after || !near(after.position, slot.toArray(), 0.025)) throw new Error(`${name} did not end up in the tray.`);
+    await play(stages, 0, 1, current);
+  }
+
+  /** The books the camera sees on the table. If some are missing, the arm gets out of the way first. */
+  async function survey(current) {
+    let seen = await look(cameras.table);
+    const missing = () => sim.books.some(({ id }) => slotWith(id) === undefined && !seen.some((book) => book.id === id));
+    if (missing() && !isHome()) {
+      setStatus('Some books are hidden. Moving the arm out of the way…');
+      await goHome(seen, current);
+      if (!current.stopped) seen = await look(cameras.table);
+    }
+    for (const { id, on_table: onTable } of seen) {
+      if (onTable) shelved.delete(slotWith(id));  // somebody took it out
+    }
+    return seen;
+  }
+
+  /** Free slots, best first: the emptiest rack, then the shelves and places that are easiest to see. */
+  function freeSlots() {
+    const filled = (rack) => [...shelved.keys()].filter((i) => cell.slots[i].rack === rack).length;
+    const cost = ({ rack, shelf, place: at }) => filled(rack) * 100 + SHELF_ORDER.indexOf(shelf) * 10 + PLACE_ORDER.indexOf(at);
+    return cell.slots.map((slot, i) => ({ ...slot, i }))
+      .filter((slot) => !shelved.has(slot.i) && (!$('rack').value || slot.rack === $('rack').value))
+      .sort((a, b) => cost(a) - cost(b));
+  }
+
+  /** Takes book `id` to the racks or to the table. Resolves to where it is now. Throws with a message if it cannot. */
+  async function move(id, toRack, current) {
+    const name = nameOf(id);
+    const seen = await survey(current);
+    if (current.stopped) return null;
+    const from = slotWith(id);
+    const book = seen.find((d) => d.id === id);
+    if (from === undefined && !book) throw new Error(`The camera does not see ${name}.`);
+    if (from === undefined && !book.on_table) throw new Error(`${name} is not standing on the table.`);
+
+    const targets = (toRack ? freeSlots() : cell.spots.filter((spot) => seen.every(
+      ({ position: [x, y] }) => Math.hypot(x - spot.x, y - spot.y) > SPOT_GAP))).slice(0, 5);
+    if (!targets.length) throw new Error(toRack ? 'There is no free place in the rack.' : 'There is no free place on the table.');
+
+    setStatus(`Planning for ${name}…`);
+    const take = from === undefined ? { position: book.position, yaw: book.yaw } : { slot: from };
+    let target, stages;
+    while (!stages) {
+      target = targets.shift();
+      try {
+        stages = await requestPlan({ take, put: toRack ? { slot: target.i } : place(target), others: othersThan(id, seen) });
+      } catch (e) {
+        if (e.target !== 'put' || !targets.length) throw e;  // otherwise try the next place
+      }
+    }
+    if (current.stopped) return null;
+    showStages(stages);
+    const where = toRack ? describe(target) : 'the table';
+    setStatus(`Taking ${name} to ${toRack ? `the ${where}` : where}.`);
+
+    if (!await play(stages, 0, 1, current)) return null;
+    const ahead = await look(cameras.wrist);
+    if (!ahead.some((d) => d.id === id)) {
+      if (from !== undefined) shelved.delete(from);
+      const other = ahead[0] ? `${nameOf(ahead[0].id)} instead of ${name}` : `no book where ${name} should be`;
+      await goHome(seen, current);
+      throw new Error(`The gripper's camera sees ${other}.`);
+    }
+    const putDown = stages.findIndex((stage) => stage.gripper === 'open');
+    if (!await play(stages, 1, 2, current)) return null;
+    if (from !== undefined) shelved.delete(from);
+    if (!await play(stages, 2, putDown + 2, current)) return null;
+    const placed = (await look(cameras.wrist)).some((d) => d.id === id);
+    if (placed && toRack) shelved.set(target.i, id);
+    if (!await play(stages, putDown + 2, stages.length, current)) return null;
+    if (!placed) throw new Error(`The gripper's camera does not see ${name} where it was put down.`);
+    return where;
   }
 
   async function run(work) {
     if (busy()) return;
     $('stages').replaceChildren();
-    if (sim.held) return setStatus('The gripper is already holding a cube. Open it first.', true);
+    if (sim.held) return setStatus('The gripper is already holding a book. Open it first.', true);
     const current = job = { stopped: false };
     sim.setGripper(false);
     setStatus('Looking…');
@@ -264,74 +274,90 @@ async function main() {
     }
   }
 
-  function stop() {
-    if (job) job.stopped = true;
-    sim.stop();
-  }
-
-  $('run').addEventListener('click', () => (busy() ? stop() : run(async (current) => {
+  /** Moves every book to the racks or the table. Books the arm cannot move are skipped and reported. */
+  const moveAll = (toRack) => run(async (current) => {
     let moved = 0;
-    const skipped = new Map();  // cube id -> why the arm cannot pick it
+    const skipped = new Map();
     while (!current.stopped) {
       const seen = await survey(current);
-      if (current.stopped) return;
-      const next = seen.find((d) => d.on_table && !inTray(d) && !skipped.has(d.id));
-      if (!next) {
-        if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
-        const missing = sim.cubes.filter((c) => !seen.some((d) => d.id === c.id)).map((c) => c.name);
-        if (missing.length) throw new Error(`Moved ${moved}. The camera does not see ${missing.join(' or ')}.`);
-        return moved ? 'Done. The camera sees every cube in the tray.' : 'Every cube is in the tray already.';
-      }
+      if (current.stopped) return null;
+      const next = sim.books.find(({ id }) => !skipped.has(id)
+        && (toRack ? seen.some((d) => d.id === id && d.on_table) : slotWith(id) !== undefined));
+      if (!next) break;
       try {
-        await pick(next.id, seen, current);
+        if (!await move(next.id, toRack, current)) continue;
         moved += 1;
+        skipped.clear();  // the book that moved may have been in the way
       } catch (e) {
         if (!e.noMotion) throw e;
         skipped.set(next.id, `${next.name}: ${e.message}`);
       }
     }
-  })));
+    if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
+    const seen = cameras.table.detections;
+    const missing = sim.books.filter(({ id }) => slotWith(id) === undefined && !seen.some((d) => d.id === id));
+    if (missing.length) throw new Error(`Moved ${moved}. The camera does not see ${missing.map((b) => b.name).join(' or ')}.`);
+    if (!moved) return `Every book is ${toRack ? 'in a rack' : 'on the table'} already.`;
+    return `Done. Moved ${moved} ${moved === 1 ? 'book' : 'books'} to ${toRack ? 'the racks' : 'the table'}.`;
+  });
 
-  const seenRows = sim.cubes.map((cube) => {
+  for (const { name } of cell.rack.sides) $('rack').append(new Option(`${name} rack`, name));
+  $('to-racks').addEventListener('click', () => moveAll(true));
+  $('to-table').addEventListener('click', () => moveAll(false));
+  $('stop').addEventListener('click', () => {
+    if (job) job.stopped = true;
+    sim.stop();
+  });
+  $('home').addEventListener('click', () => run(async (current) => {
+    await goHome(await look(cameras.table), current);
+    return 'Ready.';
+  }));
+
+  const bookRows = sim.books.map((book) => {
     const row = document.createElement('li');
-    row.innerHTML = '<div><strong></strong><small></small></div><button>Pick</button>';
-    row.querySelector('strong').textContent = cube.name;
+    row.innerHTML = '<div><strong></strong><small></small></div><button></button>';
+    row.querySelector('strong').textContent = `${book.name} ${book.title}`;
     const button = row.querySelector('button');
-    button.setAttribute('aria-label', `Pick ${cube.name}`);
     button.addEventListener('click', () => run(async (current) => {
-      const seen = await survey(current);
-      if (!current.stopped) await pick(cube.id, seen, current);
-      return `Done. The camera sees ${cube.name} in the tray.`;
+      const where = await move(book.id, slotWith(book.id) === undefined, current);
+      return `Done. ${book.name} is now ${where === 'the table' ? 'on' : 'in'} the ${where?.replace('the ', '')}.`;
     }));
     $('seen').append(row);
-    return { cube, button, detail: row.querySelector('small') };
+    return { book, button, detail: row.querySelector('small') };
   });
 
   // --- every frame ----------------------------------------------------------------
 
   function refreshPanel() {
     const locked = busy();
-    $('run').textContent = locked ? 'Stop' : 'Pick all';
-    $('run').disabled = false;
-    $('gripper').disabled = $('reset').disabled = locked;
+    $('moves').hidden = locked;
+    $('stop').hidden = !locked;
+    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'rack']) $(id).disabled = locked;
     $('gripper').textContent = sim.gripperClosed ? 'Open gripper' : 'Close gripper';
-    for (const { cube, button, detail } of seenRows) {
-      const found = eye.detections.find((d) => d.id === cube.id);
-      button.disabled = locked || (found !== undefined && (!found.on_table || inTray(found)));
-      let text = eye.error ?? 'not seen';
-      if (found && !found.on_table) text = 'seen, not on the table';
+    for (const { book, button, detail } of bookRows) {
+      const slot = slotWith(book.id);
+      const found = cameras.table.detections.find((d) => d.id === book.id);
+      button.disabled = locked || (slot === undefined && found !== undefined && !found.on_table);
+      const action = slot === undefined ? 'To rack' : 'To table';
+      if (button.textContent !== action) {
+        button.textContent = action;
+        button.setAttribute('aria-label', `${book.name} ${action.toLowerCase()}`);
+      }
+      let text = cameras.table.error ?? 'not seen';
+      if (sim.isHeld(book)) text = 'in the gripper';
+      else if (slot !== undefined) text = describe(cell.slots[slot]);
+      else if (found && !found.on_table) text = 'seen, not standing on the table';
       else if (found) {
-        const { x, y } = cube.object.position;
-        const error = Math.hypot(found.position[0] - x, found.position[1] - y) * 1000;
+        const error = Math.hypot(found.position[0] - book.object.position.x, found.position[1] - book.object.position.y) * 1000;
         text = `x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
-          + (cube.atRest && !sim.isHeld(cube) ? `, off by ${error.toFixed(1)} mm` : '');
+          + (book.atRest ? `, off by ${error.toFixed(1)} mm` : '');
       }
       if (detail.textContent !== text) detail.textContent = text;
     }
-    for (const thing of things) {
-      const values = thing.read();
-      thing.inputs.forEach((field, i) => {
-        field.disabled = locked || thing.held();
+    for (const { book, inputs } of rows) {
+      const values = [book.object.position.x * 100, book.object.position.y * 100, book.turn * DEGREES];
+      inputs.forEach((field, i) => {
+        field.disabled = locked || sim.isHeld(book);
         const text = (Math.round(values[i] * 10) / 10 + 0).toString();
         if (document.activeElement !== field && field.value !== text) field.value = text;
       });
@@ -346,11 +372,8 @@ async function main() {
   setStatus('Ready.');
   viewer.start((seconds) => {
     sim.update(seconds);
-    sim.slots().forEach((slot, i) => {
-      slotMeshes[i].position.copy(slot);
-      slotMeshes[i].material.color.setHex(STATE_COLORS[sim.slotState(slot)]);
-    });
-    eye.update(seconds);
+    cameras.table.update(seconds);
+    cameras.wrist.update(seconds);
     refreshPanel();
   });
 }

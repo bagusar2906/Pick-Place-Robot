@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
-from .kinematics import ROBOT_FILE
+from .cell import SLOTS, SPOTS, Place
+from .kinematics import ROBOT_FILE, Robot
 from .planner import Planner, PlanningError
 from .vision import Vision
 
@@ -27,7 +28,7 @@ for extension, mime in {".js": "text/javascript", ".mjs": "text/javascript", ".g
     CONTENT_TYPES.add_type(mime, extension)
 
 VISION = web.AppKey("vision", Vision)
-PLANNER = web.AppKey("planner", Planner)
+ROBOT = web.AppKey("robot", Robot)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
 
@@ -55,39 +56,51 @@ async def read_json(request):
 
 # --- pick and place -------------------------------------------------------------------
 
+def read_place(value, name):
+    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw"} (on the table)."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    for key, places in (("slot", SLOTS), ("spot", SPOTS)):
+        if key in value:
+            if type(value[key]) is not int or not 0 <= value[key] < len(places):
+                raise ValueError(f"{key} must be a whole number from 0 to {len(places) - 1}")
+            return places[value[key]]
+    yaw, = numbers([value.get("yaw", 0)], 1, "yaw")
+    return Place(tuple(numbers(value.get("position"), 3, f"{name} position")), yaw)
+
+
 async def plan(request):
+    """Plans moving a book from "take" to "put", or without them the way home."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
-        pick = numbers(body.get("pick"), 3, "pick")
-        place = numbers(body.get("place"), 3, "place")
-        pick_yaw, place_yaw = numbers([body.get("pick_yaw", 0), body.get("place_yaw", 0)], 2, "yaws")
-        obstacles = body.get("obstacles", [])
-        if not isinstance(obstacles, list) or len(obstacles) > 20:
-            raise ValueError("obstacles must be a list of at most 20 positions")
-        obstacles = [numbers(o, 2, "each obstacle") for o in obstacles]
+        places = [read_place(body.get(name), name) for name in ("take", "put")] if "take" in body or "put" in body else []
+        others = body.get("others", [])
+        if not isinstance(others, list) or len(others) > 60:
+            raise ValueError("others must be a list of at most 60 places")
+        others = [read_place(other, "each of the others") for other in others]
     except ValueError as e:
         return error(400, str(e))
     try:
-        stages = await asyncio.to_thread(
-            request.app[PLANNER].pick_and_place, joints, pick, pick_yaw, place, place_yaw,
-            body.get("gentle") is True, obstacles, body.get("return_home") is True)
+        planner = Planner(request.app[ROBOT], others)
+        stages = await asyncio.to_thread(planner.move_book if places else planner.go_home, joints, *places)
     except PlanningError as e:
         log.info("No plan: %s", e)
-        return error(422, str(e))
+        return web.json_response({"error": str(e), "target": e.target}, status=422)
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
     return web.json_response({"stages": stages})
 
 
 async def detect(request):
-    """Finds the tagged cubes in an overhead camera image, sent as the request body."""
+    """Finds the tagged books in an image from the camera named in ?view=, sent as the request body."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
-        detections = await asyncio.to_thread(request.app[VISION].detect, await request.read())
+        found = await asyncio.to_thread(
+            request.app[VISION].detect, await request.read(), request.query.get("view", "table"))
     except ValueError as e:
         return error(400, str(e))
-    return web.json_response({"detections": detections})
+    return web.json_response({"detections": found})
 
 
 # --- messaging demo -------------------------------------------------------------------
@@ -187,7 +200,7 @@ async def no_stale_files(request, handler):
 
 def create_app():
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
-    app[PLANNER] = Planner()
+    app[ROBOT] = Planner().robot
     app[VISION] = Vision()
     app[SOCKETS] = {}
     app[IDS] = itertools.count(1)

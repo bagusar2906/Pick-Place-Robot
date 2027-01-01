@@ -6,7 +6,8 @@ import pytest
 
 from server.app import create_app
 
-PLAN = {"joints": [0] * 6, "pick": [-0.157, -0.216, 0.6438], "place": [-0.187, 0.216, 0.6438]}
+ON_TABLE = {"position": [0.76, 0, 0.705], "yaw": 0.1}
+PLAN = {"joints": [0.762, -1.102, -1.481, 2.583, -0.809, 0], "take": ON_TABLE, "put": {"slot": 10}}
 
 
 @pytest.fixture
@@ -25,17 +26,38 @@ async def test_pages_and_script_types(client):
 async def test_plan(client):
     response = await client.post("/api/plan", json=PLAN)
     assert response.status == 200
-    assert len((await response.json())["stages"]) == 4
+    assert [s["name"] for s in (await response.json())["stages"]][3:5] == ["carry", "insert"]
+    response = await client.post("/api/plan", json=PLAN | {"take": {"slot": 10}, "put": {"spot": 1}, "others": [ON_TABLE, {"slot": 11}]})
+    assert [s["name"] for s in (await response.json())["stages"]][3:5] == ["carry", "lower"]
+
+
+async def test_plan_home(client):
+    response = await client.post("/api/plan", json={"joints": [0.5, -1.102, -1.481, 2.583, -0.809, 0]})
+    assert [s["name"] for s in (await response.json())["stages"]] == ["home"]
 
 
 @pytest.mark.parametrize("change, status", [
-    ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"pick": ["a", 0, 0]}, 400),
-    ({"pick": [float("nan"), 0, 0]}, 400), ({"pick_yaw": "x"}, 400), ({"obstacles": [[1]]}, 400), ({"pick": [2, 0, 0.6438]}, 422),
+    ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
+    ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
+    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"put": {"slot": 60}}, 400), ({"put": {"slot": "1"}}, 400),
+    ({"put": {"spot": -1}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
 async def test_bad_plans(client, change, status):
     response = await client.post("/api/plan", json=PLAN | change)
     assert response.status == status
     assert (await response.json())["error"]
+
+
+async def test_failed_plan_names_the_target(client):
+    far = {"position": [3, 0, 0.705]}
+    for name in ("take", "put"):
+        response = await client.post("/api/plan", json=PLAN | {name: far})
+        assert (await response.json())["target"] == name
+
+
+async def test_detect_rejects_an_unknown_view(client):
+    response = await client.post("/api/detect?view=attic", data=b"x", headers={"Content-Type": "image/jpeg"})
+    assert response.status == 400
 
 
 async def test_malformed_requests(client):

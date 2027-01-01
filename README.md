@@ -1,7 +1,7 @@
 # Pick-Place-Robot
 
-A Niryo One robot arm finds tagged cubes with a simulated overhead camera and puts them in a tray, in an HTML page
-with a Python server. It started as a port of the
+A UR5e robot arm moves books between a table and three storage racks, in an HTML page with a Python server.
+It finds the books by their ArUco tags with simulated cameras. It started as a port of the
 pick-and-place tutorial from [Unity Robotics Hub](https://github.com/Unity-Technologies/Unity-Robotics-Hub),
 and needs neither Unity nor ROS.
 
@@ -20,51 +20,66 @@ On Linux or macOS use `.venv/bin/` instead of `.venv\Scripts\`. Then open <http:
 
 Tests: `pip install -r requirements-dev.txt`, then `python -m pytest`.
 
-## How the camera works
+## The cell
 
-1. The page renders the scene from the overhead camera and sends the picture to `POST /api/detect`.
-2. `server/vision.py` finds the ArUco tags (4x4_50) with OpenCV. The camera's position and lens are known
-   (`static/assets/camera.json`), so each tag's pixels give its place on the table.
-3. The planner gets those positions, never the simulator's own. The page shows the difference as "off by".
-4. If a cube is hidden behind the parked arm, the arm swings aside for a second look.
-   Afterwards the camera checks that the cube is in the tray.
+The robot stands on a pedestal. The table is in front of it, and there is a rack to its left, its right and behind it.
+Each rack has five shelves with room for four books each, 60 places in all. Books stand upright with the spine out.
+The gripper (Robotiq 2F-85) holds a book by its covers, from the spine side.
 
-The tags are on the cubes' top faces only, so a cube that has tipped over is not seen.
-To change the camera, edit `camera.json` and restart the server. `tools/make_tags.py` draws the tags.
+- **All to racks** and **All to table** move every book. The button beside a book moves just that one.
+- Books go to the emptiest rack unless you choose one.
+- Drag a book to move it on the table, or drag it out of a rack.
+- A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
 
-## What replaced what
+Sizes and places are in `static/assets/cell.json`, which the page and the server both read. Restart the server after a change.
 
-| Original | Here |
+## How the cameras work
+
+Every book has the same tag (4x4_50) on its top edge and on its spine.
+
+1. The camera **above the table** sends its picture to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV.
+   The camera's position and lens are known (`static/assets/camera.json`) and so is a book's height, so each tag's
+   pixels give the book's position and direction. The page shows how far off that is.
+2. The camera **on the gripper** reads the spine before the robot grips a book, so it never takes the wrong one,
+   and again after it has put the book down.
+3. The page keeps a list of what the robot put where. The camera above the table cannot see into the racks.
+
+The planner gets these positions, never the simulator's own. `tools/make_tags.py` draws the tags.
+
+## How it is built
+
+| Part | Where |
 |---|---|
-| Unity scene, URDF importer | three.js: `static/js/viewer.js`, `robot.js` |
-| Unity physics, `TrajectoryPlanner.cs`, `TargetPlacement.cs` | Rapier and `static/js/simulation.js` |
-| MoveIt and `mover.py` | `server/planner.py`, `server/kinematics.py` (numpy) |
-| ROS topics and services, ROS-TCP-Connector | HTTP and a WebSocket: `server/app.py` |
-| ROS–Unity integration tutorials | `/messaging` page, `static/js/messaging.js` |
-| `niryo_one.urdf`, `joint_limits.yaml` | `static/assets/niryo_one/robot.json` |
+| Kinematics (exact inverse), motion planning (RRT-Connect), timing | `server/kinematics.py`, `server/planner.py` (numpy) |
+| Places and collision boxes | `server/cell.py` |
+| Tag detection | `server/vision.py` (OpenCV) |
+| Web server | `server/app.py` (aiohttp) |
+| 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
+| Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
+| Cameras and controls | `static/js/camera.js`, `main.js` |
+| Messaging demo of the original tutorials | `/messaging`, `static/js/messaging.js` |
+| Conversion of the robot model | `tools/build_robot.py` |
 
-Units are metres and radians. x points forward from the robot, y to its left, z up. The table top is at z = 0.63.
+Units are metres and radians. x points forward from the robot, y to its left, z up from the floor.
 
-## How it differs from the original
+Good to know:
 
-- **Grip point.** The original aims the tool flange, which puts the finger tips about 16 mm inside the table.
-  Here the point between the finger tips goes to the cube.
-- **Obstacles.** The planner avoids the table, the robot's base and the other cubes. The original ignored them all.
-- **Placing.** The arm always lowers the cube. The original dropped it from 5 cm, which is too loose for a tray.
-- **Holding the cube.** Once both fingers touch the cube it is attached to the gripper until the gripper opens.
-  The original relied on friction.
-- **Reach.** Joint 1 turns 175° each way, so a strip a few degrees wide directly behind the robot cannot be reached.
-- **Left out.** Driving a real Niryo One (tutorial part 4), which needs the robot's ROS driver.
+- The planner keeps the arm, the gripper and the carried book clear of the table, the racks, the other books and the arm itself.
+- Once the fingers touch a book it is attached to the gripper until the gripper opens. Friction is not simulated.
+- Joint speeds are limited to about half of what a real UR5e can do. This is a simulation, not a controller for a real robot.
 
 ## API
 
-`POST /api/plan` with `{"joints": [6 angles], "pick": [x, y, z], "pick_yaw": 0, "place": [x, y, z], "place_yaw": 0}`
+`POST /api/plan` with `{"joints": [6 angles], "take": place, "put": place, "others": [place, ...]}`
 returns `{"stages": [{"name", "points": [{"t", "q"}], "gripper": "close" | "open" | null}]}`.
-Optional: `"gentle": true` lowers the cube before letting go, `"obstacles": [[x, y], ...]` are other cubes to avoid,
-and `"return_home": true` ends with the arm parked. It answers 400 for malformed input and 422 with an `error` text when there is no motion.
+A place is `{"slot": 0-59}` in a rack, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a}`:
+a book's centre and the direction from its spine to its opening edge. `others` are the books to stay clear of.
+Without `take` and `put` it plans the way home. It answers 400 for malformed input and 422 when there is no motion,
+with an `error` text and a `target` (`"take"`, `"put"` or null) that says which place is the trouble.
 
-`POST /api/detect` with a 1280 x 960 JPEG or PNG from the overhead camera returns
+`POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
 `{"detections": [{"id", "name", "corners", "position", "yaw", "on_table"}]}`.
+`view=wrist` takes 640 x 480 and returns only `id`, `name` and `corners`.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.
@@ -73,6 +88,6 @@ and `"return_home": true` ends with the arm parked. It answers 400 for malformed
 
 Copyright (C) 2027 Bagus Arjanto. Licensed under the [GNU General Public License v3.0](LICENSE).
 
-Parts by others keep their own licences. The robot model (`static/assets/niryo_one`) is © Niryo, GPLv3. The table comes from Unity Robotics Hub,
-© Unity Technologies, Apache 2.0, converted to GLB. three.js (MIT) and Rapier (Apache 2.0) are in
-`static/vendor`, so the page works offline. `tools/` holds the scripts that converted the original model files.
+Parts by others keep their own licences. The robot and gripper models (`static/assets/ur5e`) were converted from
+[MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie), © ROS-Industrial, BSD; see the licence files there.
+three.js (MIT) and Rapier (Apache 2.0) are in `static/vendor`, so the page works offline.

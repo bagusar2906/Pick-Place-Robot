@@ -1,8 +1,9 @@
-"""Finds the ArUco tags on the cubes in an overhead camera image.
+"""Finds the ArUco tags on the books in the camera images.
 
-The camera's position and lens are known (camera.json), and the cubes stand on the
-table, so each tag corner is found by following its pixel's ray down to the height of
-the cube's top face. This needs no depth and has no mirror ambiguity.
+Every book has the same tag twice. The camera above the table sees the one on the top edge. Its
+position and lens are known (camera.json) and so is the height of a standing book, so each tag corner
+is found by following its pixel's ray down to that height. This needs no depth and has no mirror
+ambiguity. The camera on the wrist reads the tag on the spine, to tell which book is in front of the gripper.
 """
 import json
 import math
@@ -11,18 +12,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .planner import CUBE_HALF, TABLE_TOP
+from .cell import HEIGHT, TABLE
 
-CAMERA_FILE = Path(__file__).parent.parent / "static" / "assets" / "camera.json"
+SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
+VIEWS, TAG_SIZE = SETTINGS["views"], SETTINGS["tag_size"]
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-SIZE_TOLERANCE = 0.12  # a tag that looks this much too big or small is not lying at table height
+SIZE_TOLERANCE = 0.08  # a tag that looks this much too big or small is not on a book standing on the table
 
 
 class Camera:
-    def __init__(self, path=CAMERA_FILE):
-        data = json.loads(Path(path).read_text())
+    def __init__(self, data):
         self.size = data["width"], data["height"]
-        self.tag_size = data["tag_size"]
         self.position = np.array(data["position"], float)
         forward = np.array(data["target"], float) - self.position
         forward /= np.linalg.norm(forward)
@@ -44,36 +44,40 @@ class Camera:
 
 
 class Vision:
-    def __init__(self, camera=None):
-        self.camera = camera or Camera()
+    def __init__(self):
+        self.cameras = {view: Camera(data) for view, data in VIEWS.items()}
         self.parameters = cv2.aruco.DetectorParameters()
         self.parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        self.parameters.cornerRefinementWinSize = 3  # a module is only about 4 pixels wide
+        self.parameters.cornerRefinementWinSize = 3  # a module is only about 7 pixels wide
 
-    def detect(self, encoded):
-        """Tags in an encoded (JPEG or PNG) camera image. Raises ValueError if it is not one."""
+    def detect(self, encoded, view="table"):
+        """Books in an encoded (JPEG or PNG) image from camera `view`. Raises ValueError for bad input."""
+        if view not in self.cameras:
+            raise ValueError(f"view must be one of {', '.join(self.cameras)}")
+        camera = self.cameras[view]
         image = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_GRAYSCALE) if encoded else None
         if image is None:
             raise ValueError("the body is not a readable image")
-        if image.shape[::-1] != self.camera.size:
-            raise ValueError("the image must be {} x {} pixels".format(*self.camera.size))
+        if image.shape[::-1] != camera.size:
+            raise ValueError("the image must be {} x {} pixels".format(*camera.size))
         corners, ids, _ = cv2.aruco.ArucoDetector(DICTIONARY, self.parameters).detectMarkers(image)
-        if ids is None:
-            return []
-        return [self._locate(int(tag), c.reshape(4, 2)) for tag, c in sorted(zip(ids.ravel(), corners), key=lambda x: x[0])]
+        found = []
+        for tag, pixels in sorted(zip([] if ids is None else ids.ravel().tolist(), corners), key=lambda item: item[0]):
+            pixels = pixels.reshape(4, 2)
+            book = {"id": tag, "name": f"BOOK-{tag:03d}", "corners": np.round(pixels, 2).tolist()}
+            found.append(book | self._locate(camera, pixels) if view == "table" else book)
+        return found
 
-    def _locate(self, tag, pixels):
-        points = self.camera.to_plane(pixels, TABLE_TOP + 2 * CUBE_HALF)
-        centre = points.mean(axis=0)
+    def _locate(self, camera, pixels):
+        """The place of a book standing on the table, from its top tag."""
+        points = camera.to_plane(pixels, TABLE["top"] + HEIGHT)
         # Corners run clockwise from the tag's top left. Use both horizontal edges for the direction.
         along = points[1] - points[0] + points[2] - points[3]
-        sides = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1)
-        error = np.abs(sides.mean() / self.camera.tag_size - 1)
+        size = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1).mean()
+        x, y = points.mean(axis=0)[:2]
         return {
-            "id": tag,
-            "name": f"SAMPLE-{tag:03d}",
-            "corners": np.round(pixels, 2).tolist(),
-            "position": [round(float(centre[0]), 5), round(float(centre[1]), 5), TABLE_TOP + CUBE_HALF],
+            "position": [round(float(x), 5), round(float(y), 5), round(TABLE["top"] + HEIGHT / 2, 5)],
             "yaw": round(math.atan2(along[1], along[0]), 5),
-            "on_table": bool(error < SIZE_TOLERANCE),
+            "on_table": bool(abs(size / TAG_SIZE - 1) < SIZE_TOLERANCE
+                             and TABLE["x"][0] < x < TABLE["x"][1] and TABLE["y"][0] < y < TABLE["y"][1]),
         }
