@@ -52,8 +52,10 @@ It answers 400 for malformed input and 422 with an `error` text when there is no
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.
 
-## Assets and licences
+## Licence
 
-The robot model (`static/assets/niryo_one`) is © Niryo, GPLv3. The table and the cube come from Unity Robotics Hub,
+Copyright (C) 2027 Bagus Arjanto. Licensed under the [GNU General Public License v3.0](LICENSE).
+
+Parts by others keep their own licences. The robot model (`static/assets/niryo_one`) is © Niryo, GPLv3. The table and the cube come from Unity Robotics Hub,
 © Unity Technologies, Apache 2.0, converted to GLB. three.js (MIT) and Rapier (Apache 2.0) are in
 `static/vendor`, so the page works offline. `tools/` holds the scripts that converted the original model files.
