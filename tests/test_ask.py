@@ -42,6 +42,9 @@ def move(to, *books):
     ("bring me chess, then put it in the back rack", [move("table", 2), move("back", 2)]),
     ("put law away, then clear the table", [move("racks", 5), move("racks", 1)]),
     ("go to the left rack", [{"do": "drive", "to": "left"}]),
+    ("sort the left rack", [{"do": "sort", "to": "left", "by": "title"}]),
+    ("please sort all the books in the back bookcase by colour", [{"do": "sort", "to": "back", "by": "color"}]),
+    ("sort the shelves alphabetically, then bring me chess", [{"do": "sort", "to": "racks", "by": "title"}, move("table", 2)]),
     ("take stock", [{"do": "check", "to": "racks"}]),
     ("please do a stocktaking of the left rack", [{"do": "check", "to": "left"}]),
     ("check the back shelf and bring me chess", [{"do": "check", "to": "back"}, move("table", 2)]),
@@ -56,6 +59,7 @@ def test_plain_requests(text, actions):
     ("bring me something for a rainy day", "rainy"), ("bring me the chess book but not the second", "but not"),
     ("bring me book 99", "no book 99"), ("bring me chess 4", "no volume 4"), ("the chess book", "Where"), ("please", "What"),
     ("bring me eight books from the right rack", "only 3"), ("sing a song", "Where"), ("bring me", "Which"),
+    ("sort the left rack by weight", "weight"),
 ])
 def test_says_what_is_not_understood(text, message):
     with pytest.raises(NotUnderstood, match=message):
@@ -105,6 +109,8 @@ async def test_claude_is_not_asked_about_plain_requests(page):
 
 async def test_claude_reads_other_requests(page):
     page.answer = {"actions": [move("table", 4), {"do": "drive", "books": [], "to": "left"}], "reply": "Birds are cheerful."}
+    for action in page.answer["actions"]:
+        action["by"] = None
     reply = await (await page.post("/api/ask", json={"text": "something cheerful for a rainy day", "books": BOOKS})).json()
     assert reply == {"actions": [move("table", 4), {"do": "drive", "to": "left"}], "reply": "Birds are cheerful.", "by": "claude"}
     (headers, body), = page.asked
@@ -114,7 +120,7 @@ async def test_claude_reads_other_requests(page):
 
 
 @pytest.mark.parametrize("answer, stop, message", [
-    ({"actions": [], "reply": "I cannot sing."}, "end_turn", None), ({"actions": [move("table", 99)], "reply": "x"}, "end_turn", "can do"),
+    ({"actions": [], "reply": "I cannot sing."}, "end_turn", None), ({"actions": [move("table", 99) | {"by": None}], "reply": "x"}, "end_turn", "can do"),
     ('{"actions": [', "max_tokens", "no sense"), ({"actions": [], "reply": ""}, "refusal", "did not answer"),
     (401, "", "did not accept"), (429, "", "busy"), (500, "", "error 500"),
 ])

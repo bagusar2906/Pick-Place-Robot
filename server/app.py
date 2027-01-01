@@ -20,6 +20,7 @@ from .ask import RACK_NAMES, NotUnderstood, ask, claude
 from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, Place
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
+from .sort import NoRoom, sort_moves
 from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
@@ -174,6 +175,29 @@ async def wish(request):
     return web.json_response(answer)
 
 
+async def sort(request):
+    """Plans sorting a rack, or all of them, see sort.py. "books" are all books in the racks, as they should stand."""
+    try:
+        body = await read_json(request)
+        rack, books = body.get("rack"), body.get("books")
+        if rack is not None and rack not in RACK_NAMES:
+            raise ValueError(f"rack must be one of {', '.join(RACK_NAMES)}")
+        if not isinstance(books, list) or any(
+                not isinstance(book, dict) or type(book.get("id")) is not int or type(book.get("slot")) is not int
+                or not 0 <= book["slot"] < len(SLOTS) for book in books):
+            raise ValueError(f'each of the books must have an "id" and a "slot" from 0 to {len(SLOTS) - 1}')
+        books = [(book["id"], book["slot"]) for book in books]
+        if any(len(set(column)) < len(books) for column in zip(*books)):
+            raise ValueError("no two books may have the same id or slot")
+    except ValueError as e:
+        return error(400, str(e))
+    try:
+        moves = sort_moves(books, rack)
+    except NoRoom as e:
+        return error(422, str(e))
+    return web.json_response({"moves": [{"id": book, "slot": slot} for book, slot in moves]})
+
+
 # --- messaging demo -------------------------------------------------------------------
 # page -> server   {"type": "pose", "position", "rotation"}            the cube reports where it is
 #                  {"type": "next_position", "position"}               the cube asks where to go
@@ -282,6 +306,7 @@ def create_app():
         web.post("/api/plan", plan),
         web.post("/api/detect", detect),
         web.post("/api/ask", wish),
+        web.post("/api/sort", sort),
         web.post("/api/color", color),
         web.get("/api/objects/{name}/pose", object_pose),
         web.get("/ws", messages),

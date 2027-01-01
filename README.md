@@ -36,6 +36,7 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 - The **Drive to** buttons send the robot to a parking place. **Go home** brings it back to the table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
 - **Take stock** looks at every shelf and corrects the robot's list of books. **Mix up books** moves some without the robot knowing.
+- **Sort** puts the books of one rack, or of all three, in order by title or colour.
 - Books go to the emptiest rack unless you choose one.
 - Books go back to the table in piles, or standing if you choose so.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
@@ -72,6 +73,17 @@ spine is in follows from where the robot stands, how it holds its arm and where 
 a tag counts as empty. At the end the page says which books were not where the list had them.
 
 "Take stock of the left rack" does the same for one rack.
+
+## Sorting the shelves
+
+**Sort** first takes stock, because a book where the list has an empty place would be run into. Then `server/sort.py` works out the
+moves. Books run from the top shelf down and from left to right, and over all racks from the left one by way of the back one to the
+right one. Empty places may stay anywhere between the books, so that as many books as possible can stay where they are. When books have
+only swapped places with each other, one of them waits in an empty place, so at least one of the 90 has to be empty. Of the moves that
+are possible next, the robot takes one that needs the least driving.
+
+Sorting one rack takes about 30 moves of 10 to 15 seconds each. All racks take far longer, since most books change racks. After
+**Stop**, **Sort** goes on from where it was. "Sort the left rack by colour" works as a request too.
 
 ## How the robot knows where it is
 
@@ -113,6 +125,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
+| Order of moves for sorting | `server/sort.py` |
 | Web server | `server/app.py` (aiohttp) |
 | 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
 | Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
@@ -154,8 +167,11 @@ separated by commas, a spine in a rack also has its `slot`, and `slots` lists al
 the rack or table it was measured from, `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 
 `POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is `"table"` or the name of a rack, returns
-`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
+`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
 if it does not understand.
+
+`POST /api/sort` with `{"rack", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot"}]}` that sort a rack, or all without `rack`.
+`books` are all books in the racks, in the wanted order. It returns 422 if an empty place is missing.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.

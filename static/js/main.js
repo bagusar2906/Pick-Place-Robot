@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
 import { loadCell, makeBase, makeBook, makeLandmarks, makeOutline, makeRack, makeSuctionCup, makeTable, standRack } from './cell.js';
-import { createSimulation } from './simulation.js';
+import { COLORS, createSimulation } from './simulation.js';
 import { createViewer } from './viewer.js';
 
 const STAGE_NAMES = {
@@ -388,11 +388,12 @@ async function main() {
 
   /**
    * Takes book `id` to the racks (or the one named `only`) or to the table, in up to two moves: only a standing book fits in a rack,
-   * and only a standing one can be laid down. Resolves to where it is now, or null if stopped.
+   * and only a standing one can be laid down. With `slotOnly` no other slot will do. Resolves to where it is now, or null if stopped.
    */
-  async function move(id, toRack, current, only = $('rack').value) {
+  async function move(id, toRack, current, only = $('rack').value, slotOnly = null) {
     const name = nameOf(id);
-    if (toRack && !freeSlots(only).length) throw new Error(fullMessage(only));
+    const room = () => freeSlots(only).filter(({ i }) => slotOnly === null || i === slotOnly);
+    if (toRack && !room().length) throw new Error(fullMessage(only));
     for (let moves = 0; moves < 3; moves++) {
       const seen = await survey(current);
       if (current.stopped) return null;
@@ -409,7 +410,7 @@ async function main() {
       if (slot === undefined && book.flat) {
         [targets, toPut, where] = [standingPlaces(book.on_pile ? seen : others, toRack), place, () => `Standing ${name} up.`];
       } else if (toRack) {
-        [targets, toPut, where] = [freeSlots(only), ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
+        [targets, toPut, where] = [room(), ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
       } else if (slot === undefined) {
         [targets, toPut, where] = [lyingPlaces(others, thicknessOf(id)), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
       } else {
@@ -528,19 +529,49 @@ async function main() {
   const rackNames = cell.rack.sides.map(({ name }) => name);
   const rackOf = (id) => cell.slots[slotWith(id)]?.rack ?? 'table';
 
+  async function post(url, body) {
+    const response = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }).catch(() => { throw new Error('The server is not answering. Is it still running?'); });
+    const reply = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(reply.error ?? `The server failed (${response.status}).`);
+    return reply;
+  }
+
+  const colorRank = new Map(COLORS.map(([name], i) => [name, i]));
+  const ORDERS = {
+    title: (a, b) => a.title.localeCompare(b.title, 'en'),
+    color: (a, b) => colorRank.get(a.colorName) - colorRank.get(b.colorName) || ORDERS.title(a, b),
+  };
+
+  /** Sorts the books in `rack`, or in all racks if it is ''. Resolves to what it did, in words, or to null if stopped. */
+  async function sortBooks(rack, by, current) {
+    // A book where the list has an empty place would be run into.
+    const names = rack && shelved.size < cell.slots.length ? [rack] : rackNames;
+    if (await takeStock(names, current) === null) return null;
+    const books = sim.books.filter(({ id }) => slotWith(id) !== undefined).sort(ORDERS[by]);
+    const { moves } = await post('/api/sort', { rack: rack || undefined, books: books.map(({ id }) => ({ id, slot: slotWith(id) })) });
+    const title = `${rack ? `the ${rack} rack` : 'the racks'} by ${by === 'color' ? 'colour' : by}`;
+    for (const [done, { id, slot }] of moves.entries()) {
+      $('said').textContent = `Sorting ${title}: move ${done + 1} of ${moves.length}.`;
+      try {
+        if (await move(id, true, current, '', slot) === null) return null;
+      } catch (e) {
+        throw new Error(`Sorting ended after ${done} of ${moves.length} moves. ${e.message}`);
+      }
+    }
+    $('said').textContent = '';
+    return moves.length ? `Done. Sorted ${title}, in ${moves.length} ${moves.length === 1 ? 'move' : 'moves'}.` : `Nothing to do. It is sorted already: ${title}.`;
+  }
+
   /** Has the server turn a request in plain words into actions, and carries them out. */
   const fulfil = (text) => run(async (current) => {
     setStatus('Thinking…');
     await survey(current);
-    const response = await fetch('/api/ask', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, books: sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: rackOf(id) })) }),
-    }).catch(() => { throw new Error('The server is not answering. Is it still running?'); });
-    const { actions, reply, error } = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(error ?? `The server failed (${response.status}).`);
+    const { actions, reply } = await post('/api/ask', { text, books: sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: rackOf(id) })) });
     $('said').textContent = reply;
     let moved = 0, stock = '';
-    for (const { do: what, books, to } of actions) {
+    for (const { do: what, books, to, by } of actions) {
       if (current.stopped) return null;
       if (what === 'drive') {
         const seen = await look(cameras.table);
@@ -548,6 +579,8 @@ async function main() {
         if (!await park(to, seen, current)) return null;
       } else if (what === 'check') {
         stock = await takeStock(to === 'racks' ? rackNames : [to], current);
+      } else if (what === 'sort') {
+        stock = await sortBooks(to === 'racks' ? '' : to, by, current);
       } else {
         const elsewhere = books.filter((id) => (to === 'racks' ? rackOf(id) === 'table' : rackOf(id) !== to));
         moved += await moveAll(elsewhere, to !== 'table', current, to === 'racks' ? '' : to);
@@ -558,10 +591,11 @@ async function main() {
     return actions.some((action) => action.do === 'drive') ? 'Done.' : actions.length ? 'Already there.' : 'Ready.';
   });
 
-  for (const { name } of cell.rack.sides) $('rack').append(new Option(`${name} rack`, name));
+  for (const { name } of cell.rack.sides) for (const id of ['rack', 'sort-rack']) $(id).append(new Option(`${name} rack`, name));
   $('to-racks').addEventListener('click', fillRacks);
   $('to-table').addEventListener('click', fetchBooks);
   $('stock').addEventListener('click', () => run((current) => takeStock(rackNames, current)));
+  $('sort').addEventListener('click', () => run((current) => sortBooks($('sort-rack').value, $('sort-by').value, current)));
   $('mix').addEventListener('click', () => {
     if (!isHome()) return setStatus('Fold the arm first, with Go home.', true);
     setStatus(`Somebody moved ${count(sim.mixUp())} in the racks. The robot does not know that yet.`);
@@ -676,7 +710,7 @@ async function main() {
     const locked = busy();
     $('moves').hidden = locked;
     $('stop').hidden = !locked;
-    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send', 'stock', 'mix']) $(id).disabled = locked;
+    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send', 'stock', 'mix', 'sort', 'sort-rack', 'sort-by']) $(id).disabled = locked;
     for (const button of driveButtons) button.disabled = locked;
     $('gripper').textContent = sim.held && sim.sucking ? 'Let go' : sim.gripperClosed ? 'Open gripper' : 'Close gripper';
     const [x, y, heading] = sim.belief;

@@ -16,7 +16,7 @@ const SUBJECTS = [
   'Oceans', 'Painting', 'Algebra', 'Birds', 'Bridges', 'Trains', 'Stars', 'Law', 'Rivers', 'Fables',
   'Optics', 'Maps', 'Ceramics', 'Logic', 'Weather', 'Insects', 'Sailing', 'Theatre', 'Geology', 'Bread',
 ];
-const COLORS = [
+export const COLORS = [
   ['red', 0xb23a48], ['blue', 0x2a6f97], ['green', 0x3c7a4e], ['purple', 0x7b4b94], ['orange', 0xc9762b], ['navy', 0x27364f],
   ['dark red', 0x8c2f39], ['teal', 0x4f7d7a], ['gold', 0xa98528], ['violet', 0x5a4a78], ['olive', 0x6b7f3a],
 ];

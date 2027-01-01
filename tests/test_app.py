@@ -143,3 +143,18 @@ async def test_scan(client):
     assert await response.json() == {"detections": [], "slots": list(range(24, 30))}
     for bad in ({"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
         assert (await client.post("/api/detect", params=query | bad, data=picture, headers={"Content-Type": "image/png"})).status == 400
+
+
+async def test_sort(client):
+    async def post(**body):
+        response = await client.post("/api/sort", json=body)
+        return response.status, await response.json()
+
+    books = [{"id": 1, "slot": 0}, {"id": 2, "slot": 1}]  # slot 0 is the right one
+    status, reply = await post(books=books, rack="left")
+    assert status == 200 and {move["id"] for move in reply["moves"]} <= {1, 2} and reply["moves"]
+    assert (await post(books=[]))[1] == {"moves": []}
+    full = [{"id": i, "slot": i - 1} for i in range(1, 91)]
+    assert (await post(books=full))[0] == 422
+    for bad in ({}, {"books": [{"id": 1}]}, {"books": [{"id": 1, "slot": 90}]}, {"books": [books[0], books[0]]}, {"books": books, "rack": "attic"}):
+        assert (await post(**bad))[0] == 400
