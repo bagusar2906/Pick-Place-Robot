@@ -35,6 +35,7 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 - **Fill the racks** puts away every book on the table. **Bring 5 books** fetches some from anywhere in the racks. The button beside a book moves just that one.
 - The **Drive to** buttons send the robot to a parking place. **Go home** brings it back to the table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
+- **Take stock** looks at every shelf and corrects the robot's list of books. **Mix up books** moves some without the robot knowing.
 - Books go to the emptiest rack unless you choose one.
 - Books go back to the table in piles, or standing if you choose so.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
@@ -62,6 +63,16 @@ ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.co
 Then restart the server. Only requests that the rules do not understand are sent, along with the list of books (title, colour, place).
 Whatever Claude answers, the robot can only move books it has and drive to places it knows. The model is set in `server/ask.py`.
 
+## Taking stock
+
+The robot fetches books by its own list of what is where. It starts with a correct one, but somebody may move books. Then the
+gripper's camera notices the wrong spine, and the robot does not take the book. **Take stock** puts the list right: the robot parks
+at each rack and holds the gripper's camera 45 cm in front of every shelf, where it can read all six spines at once. Which place a
+spine is in follows from where the robot stands, how it holds its arm and where the tag is in the picture. A place in view without
+a tag counts as empty. At the end the page says which books were not where the list had them.
+
+"Take stock of the left rack" does the same for one rack.
+
 ## How the robot knows where it is
 
 It is not told. As with a real robot:
@@ -87,9 +98,9 @@ Every book has a tag (ArUco 4x4_1000) on its top edge and the same one on its sp
    pixels give the book's position and direction. The page shows how far off that is.
    In a pile it sees only the top book. How large the tag looks tells how high the pile is, to about 2 mm.
 2. The camera **on the gripper** reads the spine before the fingers grip a book, so it never takes the wrong one,
-   and again after it has put the book down.
+   and again after it has put the book down. It also reads the shelves when taking stock.
 3. The camera **on the base** sees the tags of the racks and the table, see above.
-4. The page keeps a list of which book is where in the racks. It starts with a complete one. The camera above the table cannot see into the racks.
+4. The page keeps a list of which book is where in the racks. It starts with a complete one, and taking stock corrects it. The camera above the table cannot see into the racks.
 
 The planner gets these positions, never the simulator's own. `tools/make_tags.py` writes the patterns of the tags.
 
@@ -131,17 +142,19 @@ Without `base` the robot is at the table.
 The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
 `{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
+`{"joints", "base", "scan": rack}` passes the gripper's camera along the shelves of a rack: one stage `look` for each.
 `{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm. It answers 400 for malformed input and 422 when there is no motion,
 with an `error` text and a `target` (`"take"`, `"put"` or null) that says which place is the trouble.
 
 `POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
 `{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table"}]}`.
-`view=wrist` takes 640 x 480 and returns only `id`, `name` and `corners`.
+`view=wrist` takes 960 x 720 and returns only `id`, `name` and `corners`. With `&joints=` (6 angles) and `&base=` (x, y, heading),
+separated by commas, a spine in a rack also has its `slot`, and `slots` lists all places in the picture.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
 the rack or table it was measured from, `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 
 `POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is `"table"` or the name of a rack, returns
-`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive", "to"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
+`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
 if it does not understand.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.

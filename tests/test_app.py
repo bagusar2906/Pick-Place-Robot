@@ -51,7 +51,7 @@ async def test_base_view_without_tags(client):
 @pytest.mark.parametrize("change, status", [
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
-    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"hold": True}, 400),
+    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"scan": "attic"}, 400), ({"scan": "left"}, 422), ({"hold": True}, 400),
     ({"base": [-2.12, 0, 3.14]}, 422), ({"put": {"slot": 90}}, 400), ({"put": {"slot": "1"}}, 400),
     ({"put": {"spot": -1}}, 400), ({"put": {"spot": 1, "thickness": 0.06}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
@@ -132,3 +132,14 @@ async def test_detect(client):
     for data, content_type in ((b"nope", "image/jpeg"), (blank, "text/plain")):
         response = await client.post("/api/detect", data=data, headers={"Content-Type": content_type})
         assert response.status == 400
+
+
+async def test_scan(client):
+    stages = (await (await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-0.6, 1.62, 1.5708], "scan": "left"})).json())["stages"]
+    assert [s["name"] for s in stages] == ["look"] * 5 + ["home"]
+    picture = cv2.imencode(".png", np.full((720, 960), 128, np.uint8))[1].tobytes()
+    query = {"view": "wrist", "joints": ",".join(map(str, stages[0]["points"][-1]["q"])), "base": "-0.6,1.62,1.5708"}
+    response = await client.post("/api/detect", params=query, data=picture, headers={"Content-Type": "image/png"})
+    assert await response.json() == {"detections": [], "slots": list(range(24, 30))}
+    for bad in ({"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
+        assert (await client.post("/api/detect", params=query | bad, data=picture, headers={"Content-Type": "image/png"})).status == 400

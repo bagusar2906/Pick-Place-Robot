@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cell import CELL, HEIGHT, LANDMARKS, TABLE, tag_size, thickness_of, to_base
+from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, RACK, SLOTS, TABLE, tag_size, thickness_of, to_base
 
 SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
 # The covers' tags are 60 mm wide. The camera sees them 0.2 mm smaller, which would make a pile seem 4 mm lower.
@@ -33,6 +33,13 @@ _V = np.arange(256) / 255
 TO_LIGHT = np.round(255 * np.where(_V <= 0.04045, _V / 12.92, ((_V + 0.055) / 1.055) ** 2.4)).astype(np.uint8)
 HEIGHT_TOLERANCE = 0.01  # m, for the height of a cover. The thinnest book is 0.03
 MOST_SKEW = 1.05         # longest to shortest side of a cover's tag. More means that the book is tilted
+
+
+READING_DISTANCE = 0.8   # m, up to which the camera on the gripper can read every spine
+TAG_ROOM = 0.025         # m around the middle of a spine that have to be in the picture to read its tag
+HALF_PITCH = min(np.diff(RACK["columns"])) / 2
+SPINE_DIRECTIONS = np.array([(math.cos(slot.yaw), math.sin(slot.yaw), 0) for slot in SLOTS])
+SPINES = np.array([slot.position for slot in SLOTS]) - SPINE_DIRECTIONS * LENGTH / 2
 
 
 class Camera:
@@ -80,6 +87,31 @@ class Vision:
             if number not in found or book.get("on_table") and not found[number].get("on_table"):
                 found[number] = book
         return [found[number] for number in sorted(found)]
+
+    def read_shelves(self, encoded, tool):
+        """Which book stands where, from a picture of the camera on the gripper, whose frame in the room is `tool` (4 x 4).
+
+        Returns (detections, slots in view). A detection of a spine in a rack has the number of its slot.
+        """
+        camera = self.cameras["wrist"]
+        local = (SPINES - tool[:3, 3]) @ tool[:3, :3]  # in the tool frame
+        depth = (local - camera.position) @ camera.axes[2]
+        facing = SPINE_DIRECTIONS @ (tool[:3, :3] @ camera.axes[2]) > 0.5
+        near = np.flatnonzero((depth > 0.1) & (depth < READING_DISTANCE) & facing)
+        pixels = camera.to_pixels(local[near])
+        scale = camera.focal / depth[near]  # pixels per metre
+        room = (pixels - (TAG_ROOM * scale)[:, None] > 0) & (pixels + (TAG_ROOM * scale)[:, None] < camera.size)
+        detections = []
+        for tag, corners in self._tags(encoded, "wrist"):
+            if tag >= 100:
+                continue  # not on a spine
+            found = {"id": tag, "name": f"BOOK-{tag:03d}", "corners": np.round(corners, 2).tolist()}
+            if len(near):
+                off = np.linalg.norm(pixels - corners.mean(axis=0), axis=1) / scale
+                if off.min() < HALF_PITCH:
+                    found["slot"] = int(near[off.argmin()])
+            detections.append(found)
+        return detections, near[room.all(axis=1)].tolist()
 
     def find_base(self, encoded):
         """Where the robot is, from a picture of the camera on its base.

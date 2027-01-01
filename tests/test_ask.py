@@ -42,6 +42,10 @@ def move(to, *books):
     ("bring me chess, then put it in the back rack", [move("table", 2), move("back", 2)]),
     ("put law away, then clear the table", [move("racks", 5), move("racks", 1)]),
     ("go to the left rack", [{"do": "drive", "to": "left"}]),
+    ("take stock", [{"do": "check", "to": "racks"}]),
+    ("please do a stocktaking of the left rack", [{"do": "check", "to": "left"}]),
+    ("check the back shelf and bring me chess", [{"do": "check", "to": "back"}, move("table", 2)]),
+    ("count the books in all the racks", [{"do": "check", "to": "racks"}]),
     ("drive back to the table", [{"do": "drive", "to": "table"}]),
 ])
 def test_plain_requests(text, actions):

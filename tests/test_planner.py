@@ -1,6 +1,7 @@
 import math
 from dataclasses import replace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -8,8 +9,11 @@ from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE
 from server.drive import BASE, OBSTACLES, drive, find_way
 from server.kinematics import Robot, level_pose
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
+from server.vision import VIEWS, Vision
 
 MIDDLE = (0.76, 0, TABLE["top"] + HEIGHT / 2)
+
+BLANK = cv2.imencode(".png", np.zeros((VIEWS["wrist"]["height"], VIEWS["wrist"]["width"]), np.uint8))[1].tobytes()
 
 
 @pytest.fixture(scope="module")
@@ -56,7 +60,7 @@ def check(planner, stages, others=(), take=None, put=None, book=finger_holds()[0
         assert np.all(np.abs(np.diff(q, axis=0) / np.diff(t)[:, None]) <= robot.max_velocity * 1.01)
         assert joints is None or np.allclose(q[0], joints, atol=1e-5)
         joints = q[-1]
-        reaching = stage["name"] not in ("approach", "fold", "carry", "home")
+        reaching = stage["name"] not in ("approach", "fold", "carry", "home", "look")
         place = {"approach": take, "reach": take, "retreat": put, "home": put}.get(stage["name"])
         aware = Planner(robot, [*others, *([place] if place and not reaching else [])], planner.base)
         aware.clearance = 0.004  # what is left of the gap between the steps the planner checks
@@ -290,3 +294,24 @@ def test_takes_books_only_where_it_is_parked(planner):
 
 def test_carries_a_book_from_one_rack_to_another(planner):
     carry_over(planner, SLOTS[45], SLOTS[75])
+
+
+@pytest.mark.parametrize("name", [rack.name for rack in RACKS])
+def test_looks_at_every_shelf(planner, name):
+    """From the middle of the parking place and from its edges."""
+    for off in ((0, 0, 0), (0.03, -0.03, 0.045), (-0.03, 0.03, -0.045)):
+        base = tuple(np.add(PARKING[name], off))
+        here = Planner(planner.robot, SLOTS, base)
+        stages = here.scan(HOME, name)
+        assert [s["name"] for s in stages] == ["look"] * 5 + ["home"]
+        check(here, stages, SLOTS)
+        seen = []
+        for stage in stages[:-1]:
+            tool = room_pose(planner, base, stage["points"][-1]["q"])
+            _, slots = Vision().read_shelves(BLANK, tool)
+            in_rack = [i for i in slots if SLOTS[i].rack == name]
+            assert len(in_rack) >= 6
+            seen += in_rack
+        assert {i for i, slot in enumerate(SLOTS) if slot.rack == name} == set(seen)
+    with pytest.raises(PlanningError, match="not parked"):
+        planner.scan(HOME, name)

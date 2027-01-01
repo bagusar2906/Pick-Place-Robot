@@ -13,10 +13,10 @@ from functools import lru_cache
 
 import numpy as np
 
-from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, Box, book_box, pile_below
+from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, Box, book_box, pile_below, to_base
 from .drive import drive
 from .kinematics import Robot, rotation, translation
-from .vision import VIEWS
+from .vision import VIEWS, Camera
 
 HOME = np.array(CELL["robot"]["home"], float)
 BACK_OFF = 0.10         # the open fingers start and end this far in front of a book (m)
@@ -33,6 +33,8 @@ FOOT = (0.10, CELL["robot"]["height"] + 0.25)  # radius and top of the space the
 CHASSIS = Box((0, 0, 0), 0, (-CELL["base"]["length"] / 2, -CELL["base"]["width"] / 2, 0),
               (CELL["base"]["length"] / 2, CELL["base"]["width"] / 2, CELL["base"]["top"]))
 NEARBY = 1.8            # things further from the base than this cannot be hit
+LOOK_FROM = (0.45, 0.42, 0.48)     # m from a rack at which the gripper's camera sees a whole shelf
+LOOK_HEIGHTS = (0, 0.1, -0.1, 0.2, -0.2, 0.3, 0.4)  # m, of the camera above the tags on the spines
 SAMPLE_PERIOD = 0.05    # time between trajectory points (s)
 
 
@@ -72,6 +74,7 @@ def cup_holds(cover, thickness=THICKNESS):
     return holds
 
 
+WRIST_CAMERA = Camera(VIEWS["wrist"])  # in the tool frame
 CUP = CELL["suction"]
 # What else is on the gripper: the camera and the suction cup.
 ATTACHED = np.hstack([
@@ -377,6 +380,47 @@ class Planner:
         """Plans folding the arm."""
         away = self._start(joints)
         return self._timed([("home", away[:-1] + self.joint_path(away[-1], HOME), None)])
+
+    def scan(self, joints, name):
+        """Plans passing the gripper's camera along the shelves of the rack `name`, from the top down, and folding the arm.
+
+        The robot has to be parked there. At the end of each stage "look" the camera sees a whole shelf.
+        """
+        rack = next(rack for rack in RACKS if rack.name == name)
+        if not parked(self.base, rack.parking):
+            raise PlanningError("The robot is not parked at that rack.")
+        path = self._start(joints)
+        stages = []
+        for shelf in reversed(CELL["rack"]["shelves"]):
+            poses = [pose for distance in LOOK_FROM for height in LOOK_HEIGHTS for pose in self._views(rack, shelf + HEIGHT / 2, distance, height)]
+            # The least movement, but rather not at a slant.
+            options = sorted(((abs(slant) * 2 + np.abs(q - path[-1]).max(), i, q) for i, (pose, slant) in enumerate(poses)
+                              for q in self.robot.solve_ik(pose, path[-1])), key=lambda option: option[:2])
+            for q in (q for _, _, q in options if self.is_free(q)):
+                try:
+                    path = path[:-1] + self.joint_path(path[-1], q)
+                    break
+                except PlanningError:
+                    continue
+            else:
+                raise PlanningError("The arm cannot bring the camera in front of every shelf.")
+            stages.append(("look", path, None))
+            path = [q]
+        return self._timed([*stages, ("home", self.joint_path(path[-1], HOME), None)])
+
+    def _views(self, rack, height, distance, above):
+        """Tool poses from which the camera looks at the middle of a shelf's tags, as (pose, how far it is above them)."""
+        target = rack.origin + (0, 0, height)
+        eye = target - distance * rack.direction + (0, 0, above)
+        eye, target = (to_base(self.base) @ (point - (*self.base[:2], 0)) for point in (eye, target))
+        forward = (target - eye) / np.linalg.norm(target - eye)
+        for up in (1, -1):  # the gripper either way up
+            right = np.cross(forward, (0, 0, up))
+            right /= np.linalg.norm(right)
+            pose = np.eye(4)
+            pose[:3, :3] = np.column_stack([right, np.cross(forward, right), forward]) @ WRIST_CAMERA.axes
+            pose[:3, 3] = eye - pose[:3, :3] @ WRIST_CAMERA.position
+            yield pose, above
 
     def move_book(self, joints, take, put):
         """Plans every stage of moving a book from Place `take`, where the robot is parked, to Place `put`.

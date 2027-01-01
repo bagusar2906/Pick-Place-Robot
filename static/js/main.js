@@ -6,7 +6,7 @@ import { createSimulation } from './simulation.js';
 import { createViewer } from './viewer.js';
 
 const STAGE_NAMES = {
-  drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
+  look: 'Look at a shelf', drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
   insert: 'Put on the shelf', lower: 'Put on the table', stand: 'Stand it up', lay: 'Lay it down', retreat: 'Back off', home: 'Return',
 };
 const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [3, 4, 2, 5, 1, 6];  // the easiest to see come first
@@ -45,6 +45,7 @@ async function main() {
   robot.tcp.add(makeSuctionCup(cell.suction));
   const cameras = await createCameras(
     viewer, robot.tcp, robot.base, { table: $('table-camera'), wrist: $('wrist-camera'), base: $('base-camera') });
+  cameras.wrist.query = () => ({ joints: robot.angles.join(), base: sim.belief.join() });
   // The robot's list of what is in the racks: slot index -> book id. It starts with a complete one and keeps it up
   // to date with what the camera on the gripper sees.
   const shelved = new Map(sim.inventory);
@@ -349,7 +350,7 @@ async function main() {
         shelved.delete(take.slot);
         const other = ahead[0] ? `${nameOf(ahead[0].id)} instead of ${name}` : `no book where ${name} should be`;
         await goHome(seen, current);
-        throw new Error(`The gripper's camera sees ${other}.`);
+        throw new Error(`The gripper's camera sees ${other}. Take stock to correct the list.`);
       }
     }
     if (!await play(stages, grip, grip + 1, current)) return null;
@@ -487,6 +488,44 @@ async function main() {
     return `Done. Moved ${count(await moveAll(ids, false, current))} to the table.`;
   });
 
+  /**
+   * Passes the gripper's camera along the shelves of the racks `names` and corrects the robot's list of books.
+   * Resolves to what it found, in words, or to null if stopped.
+   */
+  async function takeStock(names, current) {
+    const before = new Map([...shelved].map(([slot, id]) => [id, slot]));
+    for (const name of names) {
+      clearStages();
+      const seen = await look(cameras.table);
+      if (!isHome() && !await goHome(seen, current)) return null;
+      if (!await park(name, seen, current)) return null;
+      setStatus(`Looking at the books in the ${name} rack…`);
+      const { stages } = await requestPlan({ scan: name, others: othersThan(null, seen) });
+      if (current.stopped) return null;
+      showStages(stages);
+      const inView = new Set(), found = new Map();  // slot index -> book id
+      for (let i = 0; i < stages.length; i++) {
+        if (!await play(stages, i, i + 1, current)) return null;
+        if (stages[i].name !== 'look') continue;
+        for (const { id, slot } of await look(cameras.wrist)) if (slot !== undefined) found.set(slot, id);
+        for (const slot of cameras.wrist.slots) inView.add(slot);
+      }
+      for (const slot of inView) shelved.delete(slot);
+      for (const [slot, id] of found) {
+        shelved.delete(slotWith(id));  // it is not where the list had it
+        shelved.set(slot, id);
+      }
+    }
+    const onTable = new Set(cameras.table.detections.map((d) => d.id));
+    const list = (ids) => (ids.length > 6 ? `${ids.length} books` : ids.map(nameOf).join(', '));
+    const moved = [...shelved].filter(([slot, id]) => before.get(id) !== slot).map(([, id]) => id);
+    const gone = [...before.keys()].filter((id) => slotWith(id) === undefined && !onTable.has(id));
+    return `Done. ${count(shelved.size)} in the racks. `
+      + (moved.length ? `Not where the list had them: ${list(moved)}.` : 'All are where the list has them.')
+      + (gone.length ? ` Not found: ${list(gone)}.` : '');
+  }
+
+  const rackNames = cell.rack.sides.map(({ name }) => name);
   const rackOf = (id) => cell.slots[slotWith(id)]?.rack ?? 'table';
 
   /** Has the server turn a request in plain words into actions, and carries them out. */
@@ -500,18 +539,21 @@ async function main() {
     const { actions, reply, error } = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(error ?? `The server failed (${response.status}).`);
     $('said').textContent = reply;
-    let moved = 0;
+    let moved = 0, stock = '';
     for (const { do: what, books, to } of actions) {
       if (current.stopped) return null;
       if (what === 'drive') {
         const seen = await look(cameras.table);
         if (!isHome() && !await goHome(seen, current)) return null;
         if (!await park(to, seen, current)) return null;
+      } else if (what === 'check') {
+        stock = await takeStock(to === 'racks' ? rackNames : [to], current);
       } else {
         const elsewhere = books.filter((id) => (to === 'racks' ? rackOf(id) === 'table' : rackOf(id) !== to));
         moved += await moveAll(elsewhere, to !== 'table', current, to === 'racks' ? '' : to);
       }
     }
+    if (stock) return stock;
     if (moved) return `Done. Moved ${count(moved)}.`;
     return actions.some((action) => action.do === 'drive') ? 'Done.' : actions.length ? 'Already there.' : 'Ready.';
   });
@@ -519,6 +561,11 @@ async function main() {
   for (const { name } of cell.rack.sides) $('rack').append(new Option(`${name} rack`, name));
   $('to-racks').addEventListener('click', fillRacks);
   $('to-table').addEventListener('click', fetchBooks);
+  $('stock').addEventListener('click', () => run((current) => takeStock(rackNames, current)));
+  $('mix').addEventListener('click', () => {
+    if (!isHome()) return setStatus('Fold the arm first, with Go home.', true);
+    setStatus(`Somebody moved ${count(sim.mixUp())} in the racks. The robot does not know that yet.`);
+  });
   $('ask').addEventListener('submit', (event) => {
     event.preventDefault();
     const text = $('wish').value.trim();
@@ -629,7 +676,7 @@ async function main() {
     const locked = busy();
     $('moves').hidden = locked;
     $('stop').hidden = !locked;
-    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send']) $(id).disabled = locked;
+    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send', 'stock', 'mix']) $(id).disabled = locked;
     for (const button of driveButtons) button.disabled = locked;
     $('gripper').textContent = sim.held && sim.sucking ? 'Let go' : sim.gripperClosed ? 'Open gripper' : 'Close gripper';
     const [x, y, heading] = sim.belief;
@@ -639,7 +686,9 @@ async function main() {
     $('where').textContent = `It thinks it is at x ${(x * 100).toFixed(1)}, y ${(y * 100).toFixed(1)} cm, turned ${Math.round(heading * DEGREES) + 0}°. `
       + `Really that is off by ${(shift * 1000).toFixed(1)} mm and ${Math.abs(turn * DEGREES).toFixed(1)}°, measured from the ${landmark && landmark !== 'table' ? `${landmark} rack` : 'table'}.`;
     const where = new Map([...shelved].map(([slot, id]) => [id, slot]));
-    $('count').textContent = `${shelved.size} of ${cell.slots.length} places in the racks are filled.`;
+    $('count').textContent = `${shelved.size} of ${cell.slots.length} places in the racks are filled, says the robot's list.`;
+    const wrong = [...shelved].filter(([slot, id]) => !sim.isIn(slot, id)).length;
+    if (wrong) $('count').textContent += ` Really ${count(wrong)} ${wrong === 1 ? 'is' : 'are'} not where it says.`;
     for (const { book, row, button, detail } of bookRows) {
       const slot = where.get(book.id);
       row.style.order = slot === undefined ? 0 : 1;  // those on the table first

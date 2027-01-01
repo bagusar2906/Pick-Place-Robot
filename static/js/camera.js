@@ -24,6 +24,8 @@ class TagCamera {
     const { width, height } = settings;
     Object.assign(this, { view, renderer, scene, canvas, width, height });
     this.detections = [];
+    this.slots = [];       // places in the racks that are in the picture of the gripper's camera
+    this.query = () => ({});  // what else the server should know about a picture
     this.location = null;  // where the robot is, as far as the base's camera can tell
     this.error = null;
     this.elapsed = 0;
@@ -79,17 +81,20 @@ class TagCamera {
 
   async lookOnce() {
     try {
+      const query = new URLSearchParams({ view: this.view, ...this.query() });
       const body = await this.takePicture();
-      const response = await fetch(`/api/detect?view=${this.view}`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body })
+      const response = await fetch(`/api/detect?${query}`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body })
         .catch(() => { throw new Error('The server is not answering. Is it still running?'); });
       const reply = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(reply.error ?? `The server failed (${response.status}).`);
       this.detections = reply.detections;
       this.location = reply.location ?? null;
+      this.slots = reply.slots ?? [];
       this.error = null;
     } catch (e) {
       this.detections = [];
       this.location = null;
+      this.slots = [];
       this.error = e.message;
     }
     this.draw();
@@ -119,6 +124,7 @@ class TagCamera {
     };
     for (const { name, corners, on_table: onTable } of this.detections) {
       outline(corners, onTable === false ? '#ffb020' : '#00e07a');
+      if (this.detections.length > 5) continue;  // the names would cover each other
       const y = corners.reduce((sum, c) => sum + c[1], 0) / 4 * scale + 12;
       const width = context.measureText(name).width + 12;
       const x = Math.min(Math.max(...corners.map((c) => c[0])) * scale + 8, this.canvas.width - width);

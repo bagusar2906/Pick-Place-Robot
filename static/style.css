@@ -71,3 +71,4 @@ input { accent-color: var(--accent); }
   aside { border-left: 0; border-top: 1px solid var(--line); }
 }
 #said:empty { display: none; }
+.stock { margin-bottom: 12px; }

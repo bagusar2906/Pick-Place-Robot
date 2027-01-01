@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, LANDMARKS, PARKING, SPOTS, TABLE, Place, tag_size, thickness_of, to_base
+from server.cell import CELL, HEIGHT, LANDMARKS, LENGTH, PARKING, SLOTS, SPOTS, TABLE, Place, tag_size, thickness_of, to_base
 from server.vision import COVER_TAG_SIZE, DICTIONARY, Vision
 
 TOP = TABLE["top"] + HEIGHT
@@ -163,3 +163,23 @@ def test_no_location_without_landmarks(vision):
 
 def test_the_other_cameras_leave_the_landmarks_out(vision):
     assert vision.detect(photo(vision.cameras["table"], [(303, flat(0.76, 0, 0))])) == []
+
+
+def test_reads_which_book_is_in_which_slot(vision):
+    """The camera 0.45 m in front of the third shelf of the back rack, with one place empty."""
+    camera = vision.cameras["wrist"]
+    shelf = [i for i, slot in enumerate(SLOTS) if slot.rack == "back"][12:18]
+    yaw, height = SLOTS[shelf[0]].yaw, SLOTS[shelf[0]].position[2]
+    ahead, left = np.array([math.cos(yaw), math.sin(yaw), 0]), np.array([-math.sin(yaw), math.cos(yaw), 0])
+    tool = np.eye(4)
+    tool[:3, :3] = np.column_stack([-left, (0, 0, -1), ahead]) @ camera.axes
+    tool[:3, 3] = np.array([-2.8, 0, height]) - 0.45 * ahead - tool[:3, :3] @ camera.position
+    books = dict(zip(shelf, (4, 88, 17, None, 30, 61)))
+    tags = []
+    for i, book in books.items():
+        spine = np.array(SLOTS[i].position) - ahead * LENGTH / 2
+        if book:
+            tags.append((book, ((spine - tool[:3, 3]) @ tool[:3, :3], -left @ tool[:3, :3], np.array([0, 0, 1]) @ tool[:3, :3])))
+    found, slots = vision.read_shelves(photo(camera, tags), tool)
+    assert {d["slot"]: d["id"] for d in found} == {i: book for i, book in books.items() if book}
+    assert set(shelf) <= set(slots)

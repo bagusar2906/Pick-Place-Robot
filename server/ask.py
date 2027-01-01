@@ -3,8 +3,8 @@
 Plain requests are understood by the rules here. They only accept a sentence of which they know every word.
 Anything else goes to Claude, if the anthropic package is installed and has credentials, else it is refused.
 
-An action is {"do": "move", "books": [numbers], "to": place} or {"do": "drive", "to": place}. A place is
-"table" or the name of a rack, and for "move" also "racks": any of them.
+An action is {"do": "move", "books": [numbers], "to": place}, {"do": "drive", "to": place} or {"do": "check", "to": place},
+which takes stock. A place is "table" or the name of a rack, for "move" also "racks": any of them, and for "check" all of them.
 """
 import logging
 import re
@@ -52,7 +52,7 @@ def understand(text, books):
     """The actions for a request, by rules. `books` are {"id", "title", "color", "place"}. Raises NotUnderstood."""
     text = re.sub(r"[’'`]", " ", text.lower())
     # A new sentence, or a verb after "and", starts another action.
-    verbs = rf"{FETCH}|{STORE}|put|move|take|carry|drive|go"
+    verbs = rf"{FETCH}|{STORE}|put|move|take|carry|drive|go|check|count|scan|stocktake"
     parts = re.split(rf"[.;!?]+|,?\s*\b(?:and )?then\b|(?:,|\band\b)\s*(?=(?:please )?(?:{verbs})\b)", text)
     actions, where = [], {book["id"]: book["place"] for book in books}
     for part in parts:
@@ -73,6 +73,11 @@ def _read(part, books, before):
     if drive:
         _nothing_left(wish)
         return {"do": "drive", "to": drive[1] or drive[2]}
+
+    if wish.take(rf"(?:do |make |start )?(?:a |the )?(?:take stock|stock ?taking|stock ?take|inventory)|check|count|scan"):
+        where = wish.take(rf"(?:(?:of|in|on) )?(?:all )?(?:the )?(?:({RACK}) ?{SHELF}|{SHELF})")
+        _nothing_left(wish, "what is of".split())
+        return {"do": "check", "to": where and where[1] or "racks"}
 
     chosen = _books_named(wish, books)
     source = wish.take(rf"(?:from|off|out of|on|in|that are on|that are in) (?:the )?(?:({RACK}) ?{SHELF}|(table))(?=.*\b(?:to|in|into|on|onto)\b)") \
@@ -158,8 +163,8 @@ def _books_described(wish, books, source, to, storing):
     raise NotUnderstood(f"Which book? {EXAMPLES}")
 
 
-def _nothing_left(wish):
-    unknown = [word for word in re.findall(r"[\w-]+", wish.text) if word not in FILLER]
+def _nothing_left(wish, filler=()):
+    unknown = [word for word in re.findall(r"[\w-]+", wish.text) if word not in FILLER and word not in filler]
     if unknown:
         raise NotUnderstood(f'I do not understand "{" ".join(unknown)}". {EXAMPLES}')
 
@@ -168,7 +173,7 @@ def check(actions, books):
     """Makes sure that the robot can be sent off with these actions. Raises NotUnderstood."""
     numbers = {book["id"] for book in books}
     for action in actions:
-        if action["do"] == "drive" and action["to"] in ("table", *RACK_NAMES):
+        if action["do"] == "drive" and action["to"] in ("table", *RACK_NAMES) or action["do"] == "check" and action["to"] in ("racks", *RACK_NAMES):
             continue
         if action["do"] != "move" or action["to"] not in ("table", "racks", *RACK_NAMES) or not action["books"] or not numbers.issuperset(action["books"]):
             raise NotUnderstood(f"That is not something the robot can do. {EXAMPLES}")
@@ -183,8 +188,8 @@ def describe(actions, books):
     parts = []
     for action in actions:
         to = {"table": "the table", "racks": "the racks"}.get(action["to"], f"the {action['to']} rack")
-        if action["do"] == "drive":
-            parts.append(f"driving to {to}")
+        if action["do"] != "move":
+            parts.append(f"{'driving to' if action['do'] == 'drive' else 'taking stock of'} {to}")
             continue
         names = [titles[number] for number in action["books"]]
         what = f"{len(names)} books" if len(names) > 4 else " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
@@ -196,11 +201,12 @@ def describe(actions, books):
 # --- Claude ---------------------------------------------------------------------------
 
 SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot can move books between a table and three \
-racks ({", ".join(RACK_NAMES)}), and drive to one of these places.
+racks ({", ".join(RACK_NAMES)}), drive to one of these places, and take stock.
 
 - "move" takes books, given by their ids from the list, to "table", to one of the racks, or to "racks" when any rack will do. \
 Bringing a book to somebody means taking it to the table.
 - "drive" only sends the robot somewhere. Its books are empty.
+- "check" takes stock: the robot looks at every shelf of one rack, or of all with "racks", to learn which book is where. Its books are empty.
 - Titles are subjects. A title with a numeral is a further volume on the same subject.
 - Choose books from the list yourself when the request leaves that open, and then few. The table has room for about {MOST_ON_TABLE}.
 - `reply` is one short sentence to the user on what the robot will do, and why if you chose the books.
@@ -229,7 +235,7 @@ async def ask_claude(client, text, books):
     from pydantic import BaseModel, ValidationError
 
     class Action(BaseModel):
-        do: Literal["move", "drive"]
+        do: Literal["move", "drive", "check"]
         books: list[int]
         to: Literal["table", "racks", *RACK_NAMES]
 
@@ -264,7 +270,7 @@ async def ask_claude(client, text, books):
     answer = response.parsed_output
     if response.stop_reason != "end_turn" or answer is None:
         raise NotUnderstood("Claude did not answer that.")
-    return [action.model_dump(exclude={"books"} if action.do == "drive" else None) for action in answer.actions], answer.reply
+    return [action.model_dump(exclude={"books"} if action.do != "move" else None) for action in answer.actions], answer.reply
 
 
 async def ask(client, text, books):

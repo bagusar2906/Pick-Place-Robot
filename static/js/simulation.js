@@ -41,6 +41,7 @@ const CUP_GIVE = 0.008;           // m, how far off the cup may be and still sea
 const EDGE = 0.09;                // m, kept between a book's centre and the table's edge
 // How badly the base drives: what the wheels really do compared with what they count.
 const SLIP = { ahead: 0.02, turn: 0.025, drift: 0.02 };  // share of the way, share of the turn, rad per m
+const MIX = { swaps: 3, moves: 2 };  // what somebody does to the books in the racks
 const PUT_DOWN = { shift: 0.03, turn: 0.05 };            // m and rad that the robot starts off its parking place
 const off = (most) => (2 * Math.random() - 1) * most;
 const FINGERS = /driver|spring_link|follower/;
@@ -322,6 +323,29 @@ class Simulation {
   push() {
     const [x, y, heading] = this.robot.pose;
     this.robot.setBase([x + off(0.08), y + off(0.08), heading + off(0.2)]);
+  }
+
+  /** Whether book `id` really stands in slot `index`. */
+  isIn(index, id) {
+    return this.books[id - 1].object.position.distanceTo(this.cell.realSlots[index]) < SEATED;
+  }
+
+  /** Has somebody swap some books in the racks and put others into free places. Returns how many were moved. */
+  mixUp() {
+    const filled = [], free = [];
+    this.cell.realSlots.forEach((slot, i) => {
+      const book = this.books.find(({ id }) => this.isIn(i, id));
+      if (book) filled.push({ slot, book }); else free.push(slot);
+    });
+    const pick = (list) => list.splice(Math.floor(Math.random() * list.length), 1)[0];
+    let moved = 0;
+    for (let i = 0; i < MIX.swaps && filled.length > 1; i++, moved += 2) {
+      const a = pick(filled), b = pick(filled);
+      a.book.moveTo(b.slot);
+      b.book.moveTo(a.slot);
+    }
+    for (let i = 0; i < MIX.moves && filled.length && free.length; i++, moved++) pick(filled).book.moveTo(pick(free));
+    return moved;
   }
 
   /** How far off the robot's idea of its place is, measured from the table or rack `name`: { shift (m), turn (rad) }. */
