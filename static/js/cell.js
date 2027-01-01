@@ -8,13 +8,15 @@ const box = (size, centre, material) => {
   return mesh;
 };
 
+const RACK_SHIFT = 0.04, RACK_TURN = 2;  // m and degrees that a rack may stand off its place on the map
+
 export async function loadCell() {
   const cell = await (await fetch('/static/assets/cell.json')).json();
   const { rack, spots, table, book } = cell;
   const radians = THREE.MathUtils.degToRad;
 
   /** Places in the racks, in the server's order: { rack, shelf, place, x, y, z, turn }. Places count from the left. */
-  cell.slots = rack.sides.flatMap(({ name, angle, position }) => {
+  const slotsOf = (sides) => sides.flatMap(({ name, angle, position }) => {
     const turn = radians(angle), c = Math.cos(turn), s = Math.sin(turn);
     const d = rack.inset + book.length / 2;
     return rack.shelves.flatMap((top, shelf) => rack.columns.map((side, i) => ({
@@ -22,6 +24,13 @@ export async function loadCell() {
       x: position[0] + c * d - s * side, y: position[1] + s * d + c * side, z: top + book.height / 2,
     })));
   });
+  cell.slots = slotsOf(rack.sides);
+  /** Where the racks and their slots really are. The robot is not told: cell.json is only its map. */
+  const off = (most) => (2 * Math.random() - 1) * most;
+  cell.realSides = rack.sides.map(({ name, angle, position: [x, y] }) => (
+    { name, angle: angle + off(RACK_TURN), position: [x + off(RACK_SHIFT), y + off(RACK_SHIFT)] }));
+  cell.realSlots = slotsOf(cell.realSides);
+
   /** Places on the table, all facing the robot: the usual ones, then others for when those are taken. */
   const spot = (radius, angle) => (
     { x: radius * Math.cos(radians(angle)), y: radius * Math.sin(radians(angle)), z: table.top + book.height / 2, turn: radians(angle) });
@@ -153,21 +162,18 @@ export function makeBase({ height, column }, { length, width, top, wheel }) {
   return { model, wheels };
 }
 
-/** Lines on the floor around a parking place. */
-export function makeParking({ length, width }, { x, y, turn }) {
-  const paint = new THREE.MeshStandardMaterial({ color: 0xf2c84b, roughness: 0.9 });
+/** The outline of the base, to draw on the floor where the robot thinks it is. */
+export function makeOutline({ length, width }) {
+  const paint = new THREE.MeshBasicMaterial({ color: 0x35c2ff });
   const model = new THREE.Group();
   const a = length + 0.12, b = width + 0.12;
   for (const side of [-1, 1]) {
     for (const [size, at] of [[[a, 0.02], [0, side * b / 2]], [[0.02, b], [side * a / 2, 0]]]) {
       const line = new THREE.Mesh(new THREE.PlaneGeometry(...size), paint);
       line.position.set(...at, 0.002);
-      line.receiveShadow = true;
       model.add(line);
     }
   }
-  model.position.set(x, y, 0);
-  model.rotation.z = turn;
   return model;
 }
 
@@ -188,6 +194,34 @@ export function makeSuctionCup({ x, z, radius }) {
   return model;
 }
 
+/** A printed picture, w x h metres, whose right and up point along the given axes. */
+function label(map, w, h, right = [1, 0, 0], up = [0, 1, 0]) {
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map, roughness: 0.8, transparent: map.isCanvasTexture }));
+  const x = new THREE.Vector3(...right), y = new THREE.Vector3(...up);
+  mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, x.clone().cross(y)));
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+const loadTag = (n) => new THREE.TextureLoader().loadAsync(`/static/assets/tag${n}.png`);
+
+/** The two plates with tags by which the robot finds the table (index 0) or a rack (from 1), in that one's frame. */
+export async function makeLandmarks({ first_tag: first, face, height, rack, table }, index) {
+  const plate = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+  const model = new THREE.Group();
+  const maps = await Promise.all([0, 1].map((k) => loadTag(first + 2 * index + k)));
+  maps.forEach((map, k) => {
+    const y = (k ? -1 : 1) * (index ? rack : table);
+    const mesh = label(map, face, face, [0, -1, 0], [0, 0, 1]);
+    mesh.position.set(-0.004, y, height);
+    model.add(box([0.003, face, face], [-0.0015, y, height], plate), mesh);
+  });
+  return model;
+}
+
 /** A hardback whose spine faces -x and its front cover -y, with tags on spine, top edge and covers. */
 export async function makeBook({ length, thickness, height, cover_tag: coverTag }, { id, title, color }) {
   const cover = new THREE.MeshStandardMaterial({ color, roughness: 0.6 });
@@ -199,30 +233,18 @@ export async function makeBook({ length, thickness, height, cover_tag: coverTag 
     box([board, thickness, height], [(board - length) / 2, 0, 0], cover),
     box([length - board - lip, thickness - 2 * board, height - 2 * lip], [(board - lip) / 2, 0, 0], paper));
 
-  const load = (n) => new THREE.TextureLoader().loadAsync(`/static/assets/tag${n}.png`);
-  const [tag, front, back] = await Promise.all([load(id), load(10 + id), load(20 + id)]);
-  const label = (map, w, h) => {
-    map.colorSpace = THREE.SRGBColorSpace;
-    map.anisotropy = 8;
-    const mesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map, roughness: 0.8, transparent: map.isCanvasTexture }));
-    mesh.receiveShadow = true;
-    return mesh;
-  };
+  const [tag, front, back] = await Promise.all([loadTag(id), loadTag(10 + id), loadTag(20 + id)]);
   const top = label(tag, 0.0425, 0.0425);
   top.position.z = height / 2 + 0.0003;
   // On the spine, right is -y and up is z.
-  const onSpine = (mesh, z) => {
-    mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
-      new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(-1, 0, 0)));
+  const onSpine = (map, w, h, z) => {
+    const mesh = label(map, w, h, [0, -1, 0], [0, 0, 1]);
     mesh.position.set(-length / 2 - 0.0003, 0, z);
     return mesh;
   };
   for (const [map, side] of [[front, 1], [back, -1]]) {
     // On the front cover right is x, on the back cover -x. Up is z on both.
-    const mesh = label(map, 0.075, 0.075);
-    mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
-      new THREE.Vector3(side, 0, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, -side, 0)));
+    const mesh = label(map, 0.075, 0.075, [side, 0, 0], [0, 0, 1]);
     mesh.position.set(0, -side * (thickness / 2 + 0.0003), coverTag);
     model.add(mesh);
   }
@@ -232,6 +254,6 @@ export async function makeBook({ length, thickness, height, cover_tag: coverTag 
   context.rotate(Math.PI / 2);
   Object.assign(context, { fillStyle: '#fff', textAlign: 'center', textBaseline: 'middle', font: '600 46px Georgia, serif' });
   context.fillText(title, 0, 0, 210);
-  model.add(top, onSpine(label(tag, 0.0425, 0.0425), 0), onSpine(label(new THREE.CanvasTexture(canvas), 0.04, 0.07), 0.064));
+  model.add(top, onSpine(tag, 0.0425, 0.0425, 0), onSpine(new THREE.CanvasTexture(canvas), 0.04, 0.07, 0.064));
   return model;
 }

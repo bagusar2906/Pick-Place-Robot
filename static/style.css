@@ -16,7 +16,8 @@ body { margin: 0; height: 100dvh; display: grid; grid-template-columns: minmax(0
 #view canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 #cameras { position: absolute; z-index: 1; left: 12px; top: 12px; width: min(300px, 38%); pointer-events: none; }
 #cameras figure { margin: 0 0 8px; border-radius: 6px; overflow: hidden; background: #0f1420; }
-#cameras .small { width: 60%; }
+#cameras .small { float: left; width: calc(50% - 4px); }
+#cameras .small + .small { margin-left: 8px; }
 #cameras canvas { position: static; width: 100%; height: auto; aspect-ratio: 4 / 3; }
 #cameras figcaption { padding: 4px 10px; color: #e6e9f2; font-size: 12px; }
 #seen { list-style: none; margin: 0 0 12px; padding: 0; }
@@ -40,6 +41,7 @@ button:disabled, input:disabled, select:disabled { opacity: .5; cursor: default;
 .row { display: flex; gap: 8px; margin-top: 8px; }
 .row > button { flex: 1; padding-inline: 6px; }
 [hidden] { display: none !important; }
+#where { margin: 10px 0; font-variant-numeric: tabular-nums; }
 #stop { margin-top: 8px; }
 .choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--muted); }
 select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); }

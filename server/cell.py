@@ -102,6 +102,10 @@ class Rack:
         half, depth, post, top = RACK["width"] / 2, RACK["depth"], RACK["post"], RACK["shelves"][-1]
         boxes = [((0, -half, z - RACK["thickness"]), (depth, half, z)) for z in RACK["shelves"]]
         boxes += [((x, y, 0), (x + post, y + post, top)) for x in (0, depth - post) for y in (-half, half - post)]
+        # The plates with the tags, which stick out at the sides.
+        mark = CELL["landmarks"]
+        low, high = (mark["height"] + side * mark["face"] / 2 for side in (-1, 1))
+        boxes += [((-0.004, y - mark["face"] / 2, low), (0, y + mark["face"] / 2, high)) for y in (-mark["rack"], mark["rack"])]
         self.steel = Box(origin, self.yaw, *zip(*boxes))
         # Everything the rack takes up, with books on its top shelf.
         self.block = Box(origin, self.yaw, (0, -half, 0), (depth, half, top + HEIGHT + 0.01))
@@ -114,6 +118,26 @@ class Rack:
 
 RACKS = [Rack(**side) for side in RACK["sides"]]
 PARKING = {"table": (0.0, 0.0, 0.0)} | {rack.name: rack.parking for rack in RACKS}  # base poses
+
+
+def _landmarks():
+    """Corners (4 x 3, clockwise from the top left) of the tags by which the robot finds the table and the racks."""
+    mark = CELL["landmarks"]
+    sides = [("table", np.array([TABLE["x"][0], 0, 0]), 0.0, mark["table"])]
+    sides += [(rack.name, rack.origin, rack.yaw, mark["rack"]) for rack in RACKS]
+    found = {}
+    for i, (name, origin, yaw, offset) in enumerate(sides):
+        ahead, left = np.array([math.cos(yaw), math.sin(yaw), 0]), np.array([-math.sin(yaw), math.cos(yaw), 0])
+        up, half = np.array([0, 0, 1.0]), mark["tag"] / 2
+        found[name] = {}
+        for k, side in enumerate((1, -1)):  # the left one first
+            centre = origin - 0.004 * ahead + side * offset * left + mark["height"] * up
+            found[name][mark["first_tag"] + 2 * i + k] = np.array(
+                [centre + half * (a * left + b * up) for a, b in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+    return found
+
+
+LANDMARKS = _landmarks()  # place -> tag -> corners, where the map has them
 SLOTS = [slot for rack in RACKS for slot in rack.slots]  # the page numbers them in the same order
 SPOTS = [Place((CELL["spots"]["radius"] * math.cos(a), CELL["spots"]["radius"] * math.sin(a), TABLE["top"] + HEIGHT / 2), a)
          for a in np.radians(CELL["spots"]["angles"]).tolist()]  # free places on the table

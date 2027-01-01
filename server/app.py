@@ -14,9 +14,9 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
-from .cell import PARKING, SLOTS, SPOTS, Place
+from .cell import SLOTS, SPOTS, Place
 from .kinematics import ROBOT_FILE, Robot
-from .planner import Planner, PlanningError
+from .planner import FINGERS, Planner, PlanningError
 from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
@@ -73,41 +73,55 @@ def read_place(value, name):
 
 
 async def plan(request):
-    """Plans moving a book from "take" to "put", or without them folding the arm and driving to "parking"."""
+    """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put"),
+    driving to a base pose ("drive"), or without any of those folding the arm."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
-        places = [read_place(body.get(name), name) for name in ("take", "put")] if "take" in body or "put" in body else []
         base = numbers(body.get("base", [0, 0, 0]), 3, "base")
-        parking = body.get("parking")
-        if parking is not None and parking not in list(PARKING):
-            raise ValueError(f"parking must be one of {', '.join(PARKING)}")
+        hold = body.get("hold")
+        if hold is not None and (type(hold) is not int or hold not in range(len(FINGERS))):
+            raise ValueError("hold must be what an earlier plan returned")
+        goal = numbers(body["drive"], 3, "drive") if "drive" in body else None
+        moving = goal is None and ("take" in body or "put" in body or hold is not None)
+        put = read_place(body.get("put"), "put") if moving else None
+        take = read_place(body.get("take"), "take") if moving and hold is None else None
         others = body.get("others", [])
         if not isinstance(others, list) or len(others) > 60:
             raise ValueError("others must be a list of at most 60 places")
         others = [read_place(other, "each of the others") for other in others]
     except ValueError as e:
         return error(400, str(e))
-    try:
+
+    def work():
         planner = Planner(request.app[ROBOT], others, base)
-        if places:
-            stages, put = await asyncio.to_thread(planner.move_book, joints, *places)
-        else:
-            stages, put = await asyncio.to_thread(planner.go_home, joints, parking), None
+        if goal:
+            return planner.drive_to(joints, goal), put, None
+        if take:
+            return planner.move_book(joints, take, put)
+        return (planner.place_book(joints, hold, put) if put else planner.go_home(joints)), put, None
+
+    try:
+        stages, put, holding = await asyncio.to_thread(work)
     except PlanningError as e:
         log.info("No plan: %s", e)
         return web.json_response({"error": str(e), "target": e.target}, status=422)
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
-    return web.json_response({"stages": stages, "flat": put and put.flat})
+    return web.json_response({"stages": stages, "flat": put and put.flat, "hold": holding})
 
 
 async def detect(request):
-    """Finds the tagged books in an image from the camera named in ?view=, sent as the request body."""
+    """Finds the tags in an image from the camera named in ?view=, sent as the request body.
+
+    The view "base" sees the racks and the table, and also tells where the robot is."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
-        found = await asyncio.to_thread(
-            request.app[VISION].detect, await request.read(), request.query.get("view", "table"))
+        image, view = await request.read(), request.query.get("view", "table")
+        if view == "base":
+            found, location = await asyncio.to_thread(request.app[VISION].find_base, image)
+            return web.json_response({"detections": found, "location": location})
+        found = await asyncio.to_thread(request.app[VISION].detect, image, view)
     except ValueError as e:
         return error(400, str(e))
     return web.json_response({"detections": found})

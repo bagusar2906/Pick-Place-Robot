@@ -1,4 +1,4 @@
-"""Driving the wheeled base: turn on the spot, go straight, turn. The arm is folded meanwhile.
+"""Driving the wheeled base: turn on the spot, go straight or back, turn. The arm is folded meanwhile.
 
 A base pose is (x, y, heading): where the middle of the base is on the floor and which way it faces.
 """
@@ -56,6 +56,9 @@ OBSTACLES = _obstacles()
 
 def find_way(start, goal):
     """The shortest way from start to goal (x, y) as a list of points, or None. Dijkstra over the obstacles' corners."""
+    # If the robot stands a little too close to something, it may still drive away from that.
+    beside = [o for o in OBSTACLES if o.blocks(start, np.add(start, 1e-3))]
+    clear = lambda i, a, b: not any(o.blocks(a, b) for o in OBSTACLES if i or o not in beside)
     points = [np.array(start, float), np.array(goal, float), *(c for o in OBSTACLES for c in o.corners())]
     best, previous, queue = {0: 0.0}, {}, [(0.0, 0)]
     while queue:
@@ -69,7 +72,7 @@ def find_way(start, goal):
             continue
         for j, point in enumerate(points):
             total = cost + float(np.linalg.norm(point - points[i])) + 0.2  # fewer turns are worth a little way
-            if j != i and total < best.get(j, math.inf) and not any(o.blocks(points[i], point) for o in OBSTACLES):
+            if j != i and total < best.get(j, math.inf) and clear(i, points[i], point):
                 best[j], previous[j] = total, i
                 heapq.heappush(queue, (total, j))
     return None
@@ -103,12 +106,18 @@ def drive(start, goal):
                 points.append({"t": time + t, "base": [x, y, heading + math.copysign(covered, angle)]})
             time, heading = points[-1]["t"], heading + angle
 
-    for a, b in zip(way, way[1:]):
+    legs = [(a, b) for a, b in zip(way, way[1:]) if np.linalg.norm(b - a) > 0.003]
+    # Each leg is driven forwards or backwards, whichever takes the least turning in all.
+    options = [(0.0, [heading])]
+    for a, b in legs:
+        ahead = math.atan2(*(b - a)[::-1])
+        options = [min(((cost + abs(math.remainder(h - past[-1], 2 * math.pi)), [*past, h]) for cost, past in options),
+                       key=lambda option: option[0]) for h in (ahead, ahead + math.pi)]
+    _, headings = min(options, key=lambda option: option[0] + abs(math.remainder(goal[2] - option[1][-1], 2 * math.pi)))
+    for (a, b), toward in zip(legs, headings[1:]):
         length = float(np.linalg.norm(b - a))
-        if length < 1e-4:
-            continue
         direction = (b - a) / length
-        turn(math.atan2(direction[1], direction[0]))
+        turn(toward)
         for t, covered in zip(*ramp(length, BASE["speed"], BASE["acceleration"])):
             x, y = (a + direction * covered).tolist()
             points.append({"t": time + t, "base": [x, y, heading]})

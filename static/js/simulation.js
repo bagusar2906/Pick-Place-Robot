@@ -16,8 +16,12 @@ const GRIP_SPEED = 0.6;           // rad/s
 const STAGE_PAUSE = 0.15;         // s, after each stage
 const SETTLE_TIMEOUT = 2;         // s, for the books to come to rest at the end
 const STOPPED = 0.01;             // m/s, below this a book counts as at rest
-const SEATED = 0.006;             // m, a book this close to a slot's centre stands in it
+const SEATED = 0.015;             // m, a book this close to a slot's centre stands in it
 const EDGE = 0.09;                // m, kept between a book's centre and the table's edge
+// How badly the base drives: what the wheels really do compared with what they count.
+const SLIP = { ahead: 0.02, turn: 0.025, drift: 0.02 };  // share of the way, share of the turn, rad per m
+const PUT_DOWN = { shift: 0.03, turn: 0.05 };            // m and rad that the robot starts off its parking place
+const off = (most) => (2 * Math.random() - 1) * most;
 const FINGERS = /driver|spring_link|follower/;
 
 export async function createSimulation(robot, cell) {
@@ -71,6 +75,8 @@ class Simulation {
     this.robot = robot;
     this.cell = cell;
     this.gripperClosed = false;
+    this.belief = [0, 0, 0];                // where the robot thinks its base is. robot.pose is where it really is
+    this.slip = null;                       // how the current drive goes wrong
     this.held = null;                       // { book, pose relative to the gripper } while holding one
     this.run = null;
     this.onStage = () => {};
@@ -85,7 +91,7 @@ class Simulation {
     this.addSolid([40, 40, 0.2], [0, 0, -0.1]);
     const { x: [x0, x1], y: [y0, y1], top } = cell.table;
     this.addSolid([x1 - x0, y1 - y0, top], [(x0 + x1) / 2, (y0 + y1) / 2, top / 2]);
-    for (const side of cell.rack.sides) {
+    for (const side of cell.realSides) {
       const frame = standRack(new THREE.Object3D(), side);
       for (const { size, centre } of cell.rackBoxes) this.addSolid(size, centre, frame);
     }
@@ -126,7 +132,8 @@ class Simulation {
     this.stop();
     this.release();
     this.gripperClosed = false;
-    this.robot.setBase([0, 0, 0]);
+    this.belief = [0, 0, 0];
+    this.robot.setBase([off(PUT_DOWN.shift), off(PUT_DOWN.shift), off(PUT_DOWN.turn)]);
     this.robot.setAngles(this.cell.robot.home);
     this.robot.setGrip(this.cell.gripper.open);
     this.moveLinks(true);
@@ -152,7 +159,7 @@ class Simulation {
 
   /** The slot a book stands in, or -1. */
   slotOf(book) {
-    return this.isHeld(book) ? -1 : this.cell.slots.findIndex((slot) => book.object.position.distanceTo(slot) < SEATED);
+    return this.isHeld(book) ? -1 : this.cell.realSlots.findIndex((slot) => book.object.position.distanceTo(slot) < SEATED);
   }
 
   /**
@@ -202,9 +209,16 @@ class Simulation {
     else this.setGripper(action === 'close');
   }
 
-  /** From here on the book is carried rigidly, until it is released. */
-  hold(book) {
-    this.held = { book, pose: this.robot.tcp.matrixWorld.clone().invert().multiply(book.object.matrixWorld) };
+  /** From here on the book is carried rigidly, until it is released. Fingers push it to the middle as they close. */
+  hold(book, centred = false) {
+    const pose = this.robot.tcp.matrixWorld.clone().invert().multiply(book.object.matrixWorld);
+    if (centred) {
+      const position = new THREE.Vector3().setFromMatrixPosition(pose).setY(0);
+      const upright = pose.elements[10] > 0;  // the gripper may be either way up
+      const turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), upright ? 0 : Math.PI);
+      pose.compose(position, turn, new THREE.Vector3(1, 1, 1));
+    }
+    this.held = { book, pose };
     book.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
   }
 
@@ -254,9 +268,41 @@ class Simulation {
     if (book) {
       // Both fingers touch the book. It is carried rigidly from here on: friction between
       // kinematic fingers and a book is not something a real-time solver does reliably.
-      this.hold(book);
+      this.hold(book, true);
     }
     return true;
+  }
+
+  // --- base -----------------------------------------------------------------------
+
+  /** Turns the wheels so that, as far as the robot can tell, its base gets to `pose`. */
+  roll([x, y, heading]) {
+    this.slip ??= { ahead: off(SLIP.ahead), turn: off(SLIP.turn), drift: off(SLIP.drift) };
+    const [x0, y0, before] = this.belief;
+    const way = (x - x0) * Math.cos(heading) + (y - y0) * Math.sin(heading);
+    const [realX, realY, realHeading] = this.robot.pose;
+    const ahead = way * (1 + this.slip.ahead);
+    const turned = realHeading + (heading - before) * (1 + this.slip.turn) + way * this.slip.drift;
+    this.robot.setBase([realX + ahead * Math.cos(turned), realY + ahead * Math.sin(turned), turned], this.cell.base);
+    this.belief = [x, y, heading];
+  }
+
+  /** Shoves the robot a little without it noticing. */
+  push() {
+    const [x, y, heading] = this.robot.pose;
+    this.robot.setBase([x + off(0.08), y + off(0.08), heading + off(0.2)]);
+  }
+
+  /** How far off the robot's idea of its place is, measured from the table or rack `name`: { shift (m), turn (rad) }. */
+  error(name) {
+    const frame = ({ angle, position } = { angle: 0, position: [0, 0] }) => standRack(new THREE.Object3D(), { angle, position });
+    const map = frame(this.cell.rack.sides.find((side) => side.name === name));
+    const real = frame(this.cell.realSides.find((side) => side.name === name));
+    for (const object of [map, real]) object.updateMatrixWorld();
+    const [x, y, heading] = this.robot.pose;
+    const place = map.localToWorld(real.worldToLocal(new THREE.Vector3(x, y, 0)));
+    const turn = heading - real.rotation.z + map.rotation.z - this.belief[2];
+    return { shift: Math.hypot(place.x - this.belief[0], place.y - this.belief[1]), turn: Math.atan2(Math.sin(turn), Math.cos(turn)) };
   }
 
   // --- manual control -------------------------------------------------------------
@@ -292,6 +338,7 @@ class Simulation {
   /** Plays the stages. Resolves to 'finished', or 'stopped' if interrupted. */
   play(stages) {
     this.stop();
+    this.slip = null;
     return new Promise((resolve) => {
       this.run = { stages, index: 0, time: 0, pause: 0, acted: false, resolve };
       this.onStage(0);
@@ -316,7 +363,7 @@ class Simulation {
     }
     const { points, gripper } = run.stages[run.index];
     this.robot.setAngles(sampleTrajectory(points, run.time, 'q'));
-    if (points[0].base) this.robot.setBase(sampleTrajectory(points, run.time, 'base'), this.cell.base);
+    if (points[0].base) this.roll(sampleTrajectory(points, run.time, 'base'));
     if (run.time < points.at(-1).t) return;
     if (gripper && !run.acted) {
       run.acted = true;

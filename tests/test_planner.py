@@ -42,12 +42,11 @@ def test_places():
         assert math.hypot(*rack.slots[0].position[:2]) > 1.5
 
 
-def check(planner, stages, others=(), take=None, put=None, book=FINGERS[0].book):
+def check(planner, stages, others=(), take=None, put=None, book=FINGERS[0].book, holding=False):
     """Stages join up, keep within the joints' limits, and hit nothing, also not the moved book before and after."""
     robot = planner.robot
-    base = planner.base
     joints = None
-    carried = None
+    carried = book if holding else None
     for stage in stages:
         points = stage["points"]
         t = np.array([p["t"] for p in points])
@@ -56,18 +55,12 @@ def check(planner, stages, others=(), take=None, put=None, book=FINGERS[0].book)
         assert np.all(np.abs(np.diff(q, axis=0) / np.diff(t)[:, None]) <= robot.max_velocity * 1.01)
         assert joints is None or np.allclose(q[0], joints, atol=1e-5)
         joints = q[-1]
-        reaching = stage["name"] not in ("approach", "fold", "drive", "carry", "home")
+        reaching = stage["name"] not in ("approach", "fold", "carry", "home")
         place = {"approach": take, "reach": take, "retreat": put, "home": put}.get(stage["name"])
-        if stage["name"] == "drive":
-            assert np.allclose(points[0]["base"], base, atol=1e-4)
-        for point in points[::4] if stage["name"] == "drive" else points:
-            if stage["name"] == "drive" or point is points[0]:
-                base = point.get("base", base)
-                aware = Planner(robot, [*others, *([place] if place and not reaching else [])], base)
-                aware.clearance = 0.004  # what is left of the gap between the steps the planner checks
-                aware.touched = place and book_box(place.seen_from(base))
-            assert aware.is_free(np.array(point["q"]), carried, reaching), stage["name"]
-        base = points[-1].get("base", base)
+        aware = Planner(robot, [*others, *([place] if place and not reaching else [])], planner.base)
+        aware.clearance = 0.004  # what is left of the gap between the steps the planner checks
+        aware.touched = place and book_box(place.seen_from(planner.base))
+        assert all(aware.is_free(x, carried, reaching) for x in q), stage["name"]
         carried = {None: carried}.get(stage["gripper"], book if stage["gripper"] in ("close", "suck") else None)
 
 
@@ -76,26 +69,36 @@ def room_pose(planner, base, q):
     return level_pose((*base[:2], 0), base[2]) @ planner.robot.tcp(q)
 
 
+def carry_over(planner, take, put, others=(), off=(0, 0, 0)):
+    """Moves a book between parking places, checking everything. `off` is how badly the robot parks at the second."""
+    first, last = (PARKING[place.rack or "table"] for place in (take, put))
+    here = Planner(planner.robot, others, first)
+    picking, _, hold = here.move_book(HOME, take, put)
+    assert [(s["name"], s["gripper"]) for s in picking] == [("approach", None), ("reach", "close"), ("lift", None), ("fold", None)]
+    check(here, picking, others, take, put, FINGERS[hold].book)
+    there = Planner(planner.robot, others, tuple(np.add(last, off)))
+    placing = there.place_book(HOME, hold, put)
+    assert [s["name"] for s in placing] == ["carry", "insert" if put.rack else "lower", "retreat", "home"]
+    assert [s["gripper"] for s in placing] == [None, "open", None, None]
+    check(there, placing, others, take, put, FINGERS[hold].book, holding=True)
+    return here, picking, there, placing
+
+
 @pytest.mark.parametrize("index", range(len(SLOTS)))
 def test_every_slot_both_ways(planner, index):
     slot, spot = SLOTS[index], SPOTS[index % 5]
     others = [other for other in SPOTS if other is not spot]
-    aware = Planner(planner.robot, others)
-    there, _ = aware.move_book(HOME, spot, slot)
-    assert [s["name"] for s in there] == ["approach", "reach", "lift", "fold", "drive", "carry", "insert", "retreat", "home"]
-    assert [s["gripper"] for s in there] == [None, "close", None, None, None, None, "open", None, None]
-    check(planner, there, others, spot, slot)
-    parked = aware.at(PARKING[slot.rack])
-    back, _ = parked.move_book(HOME, slot, spot)
-    assert [s["name"] for s in back][6] == "lower"
-    check(parked, back, others, slot, spot)
+    off = np.random.default_rng(index).uniform(-1, 1, 3) * (0.03, 0.03, 0.045)
+    carry_over(planner, spot, slot, others, off)
+    carry_over(planner, slot, spot, others, off)
 
 
 def test_the_book_stays_upright_and_lands_in_its_place(planner):
+    """Also if the robot parks badly, as long as it knows."""
     take, put = Place(MIDDLE, 0.3), SLOTS[33]
-    stages = {s["name"]: s["points"][-1]["q"] for s in planner.move_book(HOME, take, put)[0]}
-    gripped = np.linalg.inv(planner.robot.tcp(stages["reach"]))
-    book = room_pose(planner, PARKING[put.rack], stages["insert"]) @ gripped @ level_pose(take.position, take.yaw)
+    here, picking, there, placing = carry_over(planner, take, put, off=(0.02, -0.03, 0.04))
+    gripped = np.linalg.inv(room_pose(planner, here.base, picking[1]["points"][-1]["q"]))
+    book = room_pose(planner, there.base, placing[1]["points"][-1]["q"]) @ gripped @ level_pose(take.position, take.yaw)
     assert np.allclose(book, level_pose(np.add(put.position, (0, 0, 0.001)), put.yaw), atol=1e-4)
 
 
@@ -140,15 +143,15 @@ def test_occupied_place(planner):
 
 
 def test_goes_home_from_between_the_shelves(planner):
-    stages, _ = planner.move_book(HOME, Place(MIDDLE, 0), SLOTS[10])
-    for name, planner in (("insert", planner.at(PARKING[SLOTS[10].rack])), ("lift", planner)):
+    here, picking, there, placing = carry_over(planner, Place(MIDDLE, 0), SLOTS[10])
+    for name, planner, stages in (("insert", there, placing), ("lift", here, picking)):
         stopped = next(s for s in stages if s["name"] == name)["points"][-1]["q"]
         (home,) = planner.go_home(stopped)
         assert np.allclose(home["points"][-1]["q"], HOME)
 
 
 def test_goes_home_with_the_cup_on_a_book(planner):
-    stages, _ = planner.move_book(HOME, piled(2), SPOTS[2])
+    stages, _, _ = planner.move_book(HOME, piled(2), SPOTS[2])
     stopped = next(s for s in stages if s["gripper"] == "suck")["points"][-1]["q"]
     Planner(planner.robot, [piled(2)]).go_home(stopped)
 
@@ -184,7 +187,8 @@ def test_piles_both_ways(planner, level, flat, angle):
     other = [piled(2, "front", -angle)]
     aware = Planner(planner.robot, other)
     for take, put, name in ((lying, standing, "stand"), (standing, lying, "lay")):
-        stages, _ = aware.move_book(HOME, take, put)
+        stages, _, hold = aware.move_book(HOME, take, put)
+        assert hold is None
         assert [s["name"] for s in stages][4] == name
         assert np.allclose(held_pose(planner, stages, take), put.pose() + [[0] * 4, [0] * 4, [0, 0, 0, 0.001], [0] * 4], atol=1e-4)
         suck = planner.robot.tcp(next(s for s in stages if s["gripper"] == "suck")["points"][-1]["q"])
@@ -193,7 +197,7 @@ def test_piles_both_ways(planner, level, flat, angle):
 
 
 def test_lays_either_cover_up(planner):
-    _, put = planner.move_book(HOME, SPOTS[2], piled(2, "any"))
+    _, put, _ = planner.move_book(HOME, SPOTS[2], piled(2, "any"))
     assert put.flat in ("front", "back")
 
 
@@ -208,18 +212,36 @@ def test_pose_of_a_flat_book():
         assert np.allclose(pose[:3, 2], (0, top, 0)) and np.linalg.det(pose) == pytest.approx(1)
 
 
-def test_drives_between_all_parking_places():
+def check_drive(points, start, goal):
+    assert points[0]["base"] == pytest.approx(start, abs=1e-4) and points[-1]["base"][:2] == pytest.approx(goal[:2], abs=0.003)
+    assert math.remainder(points[-1]["base"][2] - goal[2], 2 * math.pi) == pytest.approx(0, abs=1e-4)
+    for p, q in zip(points, points[1:]):
+        (x0, y0, h0), (x1, y1, h1), dt = p["base"], q["base"], q["t"] - p["t"]
+        assert math.hypot(x1 - x0, y1 - y0) <= BASE["speed"] * dt * 1.02 + 1e-4
+        assert abs(h1 - h0) <= BASE["turn_speed"] * dt * 1.02 + 1e-4
+        # Wheels cannot move it sideways.
+        assert abs((y1 - y0) * math.cos(h1) - (x1 - x0) * math.sin(h1)) < 1e-4
+
+
+def test_drives_between_all_parking_places(planner):
     for a in PARKING.values():
         for b in PARKING.values():
             points = drive(a, b)
-            assert points[0]["base"] == pytest.approx(a, abs=1e-4) and points[-1]["base"][:2] == pytest.approx(b[:2], abs=1e-4)
-            assert math.remainder(points[-1]["base"][2] - b[2], 2 * math.pi) == pytest.approx(0, abs=1e-4)
-            for p, q in zip(points, points[1:]):
-                (x0, y0, h0), (x1, y1, h1), dt = p["base"], q["base"], q["t"] - p["t"]
-                assert math.hypot(x1 - x0, y1 - y0) <= BASE["speed"] * dt * 1.02 + 1e-4
-                assert abs(h1 - h0) <= BASE["turn_speed"] * dt * 1.02 + 1e-4
-                # Wheels cannot move it sideways.
-                assert abs((y1 - y0) * math.cos(h1) - (x1 - x0) * math.sin(h1)) < 1e-4
+            check_drive(points, a, b)
+            for point in points[::5]:
+                there = planner.at(point["base"])
+                assert all(there.is_free(HOME, book) for book in (None, *(hold.book for hold in FINGERS)))
+
+
+def test_backs_out_instead_of_turning_around():
+    points = drive(PARKING["left"], (-0.6, 1.02, math.pi / 2))
+    assert all(p["base"][2] == pytest.approx(math.pi / 2, abs=1e-4) for p in points)
+    check_drive(points, PARKING["left"], (-0.6, 1.02, math.pi / 2))
+
+
+def test_drives_away_from_something_too_close():
+    x, y, heading = PARKING["left"]
+    assert drive((x + 0.1, y + 0.12, heading), (x, 1.0, heading)) is not None
 
 
 def test_drives_around_the_table():
@@ -238,17 +260,20 @@ def test_the_folded_arm_stays_within_its_radius(planner):
     assert max(np.hypot(p[0], p[1]).max() for p in points) <= BASE["folded_radius"] + 0.005
 
 
-def test_comes_back_to_the_table_from_anywhere(planner):
-    stages = planner.at((-1.0, 0.6, 2.0)).go_home(HOME + 0.1, "table")
+def test_folds_the_arm_before_driving(planner):
+    planner = planner.at((-1.0, 0.6, 2.0))
+    stages = planner.drive_to(HOME + 0.1, (0, 0, 0))
     assert [s["name"] for s in stages] == ["fold", "drive"]
-    assert stages[-1]["points"][-1]["base"] == pytest.approx([0, 0, 0], abs=1e-4)
-    assert [s["name"] for s in planner.go_home(HOME, "table")] == ["home"]
+    assert stages[-1]["points"][-1]["base"][:2] == pytest.approx([0, 0], abs=0.003)
+    with pytest.raises(PlanningError, match="no way"):
+        planner.drive_to(HOME, (0.78, 0, 0))
 
 
-def test_fetches_a_book_from_another_rack(planner):
-    """The robot is at one rack and the book in another."""
-    planner = planner.at(PARKING["left"])
-    take, put = SLOTS[30], SLOTS[50]
-    stages, _ = planner.move_book(HOME, take, put)
-    assert [s["name"] for s in stages][:3] == ["drive", "approach", "reach"]
-    check(planner, stages, [], take, put)
+def test_takes_books_only_where_it_is_parked(planner):
+    with pytest.raises(PlanningError, match="not parked") as e:
+        planner.move_book(HOME, SLOTS[30], SPOTS[0])
+    assert e.value.target == "take"
+
+
+def test_carries_a_book_from_one_rack_to_another(planner):
+    carry_over(planner, SLOTS[30], SLOTS[50])

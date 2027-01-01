@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, SPOTS, TABLE, THICKNESS, Place
+from server.cell import CELL, HEIGHT, LANDMARKS, PARKING, SPOTS, TABLE, THICKNESS, Place, to_base
 from server.vision import COVER_TAG_SIZE, DICTIONARY, TAG_SIZE, Vision
 
 TOP = TABLE["top"] + HEIGHT
@@ -27,7 +27,7 @@ def photo(camera, tags, noise=3):
     for tag, (centre, right, up) in tags:
         face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(DICTIONARY, tag, 192), *[24] * 4,
                                   cv2.BORDER_CONSTANT, value=255)
-        half = (COVER_TAG_SIZE if tag > 9 else TAG_SIZE) / 2 * 240 / 192
+        half = (CELL["landmarks"]["tag"] if tag > 30 else COVER_TAG_SIZE if tag > 9 else TAG_SIZE) / 2 * 240 / 192
         world = [np.add(centre, np.multiply(right, u) + np.multiply(up, v))
                  for u, v in ((-half, half), (half, half), (half, -half), (-half, -half))]
         target = ((camera.to_pixels(world) + 0.5) * scale - 0.5).astype(np.float32)
@@ -100,3 +100,50 @@ def test_empty_table(vision):
 def test_rejects_other_data(vision, data):
     with pytest.raises(ValueError):
         vision.detect(data)
+
+
+def landmarks_from(base, names=LANDMARKS, hidden=()):
+    """What photo() needs to show the tags on the racks and the table as the camera on a base at `base` sees them."""
+    tags = []
+    for name in names:
+        for tag, corners in LANDMARKS[name].items():
+            local = (corners - (*base[:2], 0)) @ to_base(base).T
+            right, up = local[1] - local[0], local[0] - local[3]
+            if tag not in hidden and local[:, 0].min() > 0.2 and np.cross(right, up) @ local.mean(axis=0) < 0:
+                tags.append((tag, (local.mean(axis=0), right / np.linalg.norm(right), up / np.linalg.norm(up))))
+    return tags
+
+
+def off_by(location, base):
+    return math.dist(location["base"][:2], base[:2]), abs(math.remainder(location["base"][2] - base[2], 2 * math.pi))
+
+
+@pytest.mark.parametrize("name", PARKING)
+def test_finds_the_base_where_it_is_parked(vision, name):
+    rng = np.random.default_rng(4)
+    for _ in range(3):
+        base = np.add(PARKING[name], rng.uniform(-1, 1, 3) * (0.04, 0.04, 0.05))
+        detections, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(base)))
+        assert (location["at"], location["tags"]) == (name, 2) and {d["name"] for d in detections} >= {name}
+        shift, turn = off_by(location, base)
+        assert shift < 0.002 and turn < math.radians(0.15)
+
+
+def test_finds_the_base_well_enough_to_park_from_further_away(vision):
+    for base in ((-0.55, 1.0, 1.5), (-0.7, 0.95, 1.75)):
+        _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(base)))
+        shift, turn = off_by(location, base)
+        assert location["at"] == "left" and shift < 0.03 and turn < math.radians(1.5)
+
+
+def test_one_tag_is_reported_as_one(vision):
+    _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(PARKING["left"], ["left"], hidden=[33])))
+    assert location is None or location["tags"] == 1
+
+
+def test_no_location_without_landmarks(vision):
+    assert vision.find_base(photo(vision.cameras["base"], [])) == ([], None)
+
+
+def test_the_other_cameras_leave_the_landmarks_out(vision):
+    assert vision.detect(photo(vision.cameras["table"], [(33, flat(0.76, 0, 0))])) == []

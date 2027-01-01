@@ -6,6 +6,10 @@ camera above the table sees one whether the book stands or lies. Its position an
 pixel's ray down to that height. The size of a cover's tag tells how high in a pile the book lies.
 This needs no depth and has no mirror ambiguity. The camera on the wrist reads the tag on the spine,
 to tell which book is in front of the gripper.
+
+The camera on the base looks for the two tags on each rack and on the table. From where they appear in the
+picture follows where the robot is. That is relative to the rack it sees: if the rack is not quite where the
+map has it, the result is the place on the map from which things would look the same.
 """
 import json
 import math
@@ -14,13 +18,15 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cell import CELL, HEIGHT, TABLE, THICKNESS
+from .cell import CELL, HEIGHT, LANDMARKS, TABLE, THICKNESS, to_base
 
 SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
 VIEWS, TAG_SIZE, COVER_TAG_SIZE = SETTINGS["views"], SETTINGS["tag_size"], SETTINGS["cover_tag_size"]
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
 COVERS = {1: "front", 2: "back"}  # by the tens of the tag
 SIZE_TOLERANCE = 0.08  # a tag that looks this much too big or small is not on a book standing on the table
+FIRST_LANDMARK = CELL["landmarks"]["first_tag"]
+MAX_PIXEL_ERROR = 2.0
 COVER_TOLERANCE = 0.025  # the same for a cover, at the nearest level. Levels differ by about 0.035
 
 
@@ -56,6 +62,78 @@ class Vision:
 
     def detect(self, encoded, view="table"):
         """Books in an encoded (JPEG or PNG) image from camera `view`. Raises ValueError for bad input."""
+        camera = self.cameras.get(view)
+        found = {}
+        for tag, pixels in self._tags(encoded, view):
+            if tag >= FIRST_LANDMARK:
+                continue
+            tens, number = divmod(tag, 10)
+            book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
+            if view == "table":
+                book |= self._locate(camera, pixels, COVERS.get(tens))
+            # The camera above can also see the top edge of a book that lies, at a slant. Keep the better tag.
+            if number not in found or book.get("on_table") and not found[number].get("on_table"):
+                found[number] = book
+        return [found[number] for number in sorted(found)]
+
+    def find_base(self, encoded):
+        """Where the robot is, from a picture of the camera on its base.
+
+        Returns (detections, location). The location is None without a landmark in sight, else the base pose on
+        the map, by which landmark it was measured ("at"), from how many tags, and the error in pixels.
+        """
+        seen = {tag: pixels for tag, pixels in self._tags(encoded, "base") if tag >= FIRST_LANDMARK}
+        size = lambda pixels: np.linalg.norm(pixels - np.roll(pixels, -1, axis=0), axis=1).mean()
+        detections, options = [], []
+        for name, tags in LANDMARKS.items():
+            mine = [tag for tag in tags if tag in seen]
+            detections += [{"id": tag, "name": name, "corners": np.round(seen[tag], 2).tolist()} for tag in mine]
+            if mine:
+                options.append((len(mine), max(size(seen[tag]) for tag in mine), name, mine))
+        # Landmarks are never mixed, as they may be off the map in different ways.
+        for count, _, name, mine in sorted(options, reverse=True):
+            base, error = self._solve_base(
+                np.vstack([LANDMARKS[name][tag] for tag in mine]), np.vstack([seen[tag] for tag in mine]))
+            if error < MAX_PIXEL_ERROR:
+                return detections, {"at": name, "base": [round(float(v), 5) for v in base], "tags": count, "error": round(error, 3)}
+        return detections, None
+
+    def _solve_base(self, corners, pixels):
+        """The base pose (x, y, heading) that best explains where the tags' corners appear, and the error in pixels."""
+        camera = self.cameras["base"]
+
+        def project(pose):
+            return camera.to_pixels((corners - (*pose[:2], 0)) @ to_base(pose).T)
+
+        # Start from several directions, as a single small tag looks much the same from two of them.
+        width = np.linalg.norm(pixels[0] - pixels[3])
+        distance = camera.focal * CELL["landmarks"]["tag"] / width
+        bearing = math.atan2(camera.centre[0] - pixels[:, 0].mean(), camera.focal)
+        centre, along = corners.mean(axis=0), corners[0] - corners[1]  # to the left
+        facing = math.atan2(along[1], along[0]) - math.pi / 2
+        best = None, math.inf
+        for swing in np.radians((-50, -20, 20, 50)):
+            direction = facing + swing
+            pose = np.array([centre[0] - distance * math.cos(direction), centre[1] - distance * math.sin(direction), direction - bearing])
+            for _ in range(20):
+                error = (project(pose) - pixels).ravel()
+                slopes = np.column_stack([((project(pose + step) - project(pose - step)) / 2e-5).ravel() for step in np.eye(3) * 1e-5])
+                change = np.linalg.lstsq(slopes, error, rcond=None)[0]
+                change *= min(1, 0.3 / max(np.abs(change).max(), 1e-12))
+                pose = pose - change
+                if np.abs(change).max() < 1e-7:
+                    break
+            local = (corners - (*pose[:2], 0)) @ to_base(pose).T
+            error = float(np.sqrt(np.mean((project(pose) - pixels) ** 2)))
+            if local[:, 0].min() > camera.position[0] and error < best[1]:
+                best = pose, error
+        pose, error = best
+        if pose is not None:
+            pose[2] = math.remainder(pose[2], 2 * math.pi)
+        return pose, error
+
+    def _tags(self, encoded, view):
+        """(number, corners in pixels) of every tag in a picture, in order."""
         if view not in self.cameras:
             raise ValueError(f"view must be one of {', '.join(self.cameras)}")
         camera = self.cameras[view]
@@ -65,17 +143,8 @@ class Vision:
         if image.shape[::-1] != camera.size:
             raise ValueError("the image must be {} x {} pixels".format(*camera.size))
         corners, ids, _ = cv2.aruco.ArucoDetector(DICTIONARY, self.parameters).detectMarkers(image)
-        found = {}
-        for tag, pixels in sorted(zip([] if ids is None else ids.ravel().tolist(), corners), key=lambda item: item[0]):
-            pixels = pixels.reshape(4, 2)
-            tens, number = divmod(tag, 10)
-            book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
-            if view == "table":
-                book |= self._locate(camera, pixels, COVERS.get(tens))
-            # The camera above can also see the top edge of a book that lies, at a slant. Keep the better tag.
-            if number not in found or book.get("on_table") and not found[number].get("on_table"):
-                found[number] = book
-        return [found[number] for number in sorted(found)]
+        return sorted(((tag, pixels.reshape(4, 2)) for tag, pixels in zip([] if ids is None else ids.ravel().tolist(), corners)),
+                      key=lambda item: item[0])
 
     def _measure(self, camera, pixels, height, tag_size=TAG_SIZE):
         """Centre, direction and relative size of a tag lying at `height`."""

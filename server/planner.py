@@ -1,7 +1,7 @@
 """Motion planning for moving a book from one place to another, in a rack, on the table or on a pile.
 
 The robot drives to a parking place and then only the arm moves. Places are given in the room; for the arm
-they are turned into the frame of the parked robot.
+they are turned into the frame of the parked robot. Where that is comes from the tags, see vision.py.
 
 A plan is a list of stages. Each stage is a timed joint trajectory plus what the
 gripper does once the stage has finished.
@@ -91,8 +91,8 @@ class PlanningError(Exception):
 
 
 def parked(base, parking):
-    """Whether a base is at a parking place."""
-    return math.dist(base[:2], parking[:2]) < 0.002 and abs(math.remainder(base[2] - parking[2], 2 * math.pi)) < 0.002
+    """Whether a base is at a parking place, as well as a robot can park."""
+    return math.dist(base[:2], parking[:2]) < 0.05 and abs(math.remainder(base[2] - parking[2], 2 * math.pi)) < 0.1
 
 
 class Planner:
@@ -349,19 +349,16 @@ class Planner:
                 return path
         raise PlanningError("The arm is too close to something. Move it clear by hand, or reset the scene.")
 
-    def _drive(self, joints, goal):
-        """Stages that fold the arm, if it is not, and drive to the base pose `goal`."""
+    def drive_to(self, joints, goal):
+        """Plans folding the arm, if it is not, and driving to the base pose `goal`."""
         away = self._start(joints)
         stages = []
         if np.abs(away[0] - HOME).max() > 0.01:
             stages.append(("fold", away[:-1] + self.joint_path(away[-1], HOME), None))
-        return stages + [("drive", self._route(goal), None)]
-
-    def _route(self, goal):
         points = drive(self.base, goal)
         if points is None:
             raise PlanningError("There is no way for the robot to drive there.")
-        return points
+        return self._timed([*stages, ("drive", points, None)])
 
     def _timed(self, stages):
         folded = HOME.tolist()
@@ -369,18 +366,20 @@ class Planner:
             [point | {"q": folded} for point in path] if name == "drive" else self.time_path(path))}
             for name, path, gripper in stages]
 
-    def go_home(self, joints, parking=None):
-        """Plans folding the arm and, if `parking` names a parking place, driving there."""
-        if parking and not parked(self.base, PARKING[parking]):
-            return self._timed(self._drive(joints, PARKING[parking]))
+    def go_home(self, joints):
+        """Plans folding the arm."""
         away = self._start(joints)
         return self._timed([("home", away[:-1] + self.joint_path(away[-1], HOME), None)])
 
-    def move_book(self, joints, take, put, return_home=True):
-        """Plans every stage of moving a book from Place `take` to Place `put`, driving where needed.
+    def move_book(self, joints, take, put):
+        """Plans every stage of moving a book from Place `take`, where the robot is parked, to Place `put`.
 
         The fingers move standing books. If the book lies flat at either end, the suction cup holds it by
-        the cover that is up there. Returns (stages, put): a `put.flat` of "any" becomes "front" or "back".
+        the cover that is up there. Returns (stages, put, hold): a `put.flat` of "any" becomes "front" or "back".
+
+        If `put` is at another parking place the stages end with the book in the folded arm, and `hold` is what
+        place_book needs to go on from there. Where exactly the robot will stand is only known after the drive,
+        so here it is only made sure that the book could be put there from the middle of the parking place.
         """
         if not take.flat and not put.flat:
             options = [(FINGERS, put)]
@@ -391,57 +390,68 @@ class Planner:
                 raise PlanningError("The robot only turns books between lying and standing.", "put")
             covers = [take.flat or put.flat] if (take.flat or put.flat) != "any" else ["front", "back"]
             options = [(CUPS[cover], replace(put, flat=put.flat and cover)) for cover in covers]
+        if not parked(self.base, PARKING[take.rack or "table"]):
+            raise PlanningError("The robot is not parked where the book is.", "take")
 
-        first, last = PARKING[take.rack or "table"], PARKING[put.rack or "table"]
-        if parked(self.base, first):
-            here, before, away = self, [], self._start(joints)
-        else:
-            here, before, away = self.at(first), self._drive(joints, first), [HOME]
-        there = here if first == last else here.at(last)
-        route = None if there is here else here._route(last)
+        stays = take.rack == put.rack
+        there = self if stays else self.at(PARKING[put.rack or "table"])
+        away = self._start(joints)
         start = away[-1]
-        take = take.seen_from(here.base)
-        options = [(holds, target.seen_from(there.base)) for holds, target in options]
-
+        take = take.seen_from(self.base)
         taken = book_box(take)
-        taking = here.with_books(pile_below(take), taken)
-        approaching = here.with_books([*pile_below(take), taken])
+        taking = self.with_books(pile_below(take), taken)
+        approaching = self.with_books([*pile_below(take), taken])
         # The book must end up the right way up, so it is held the same way at both ends.
         grips = [(hold, target, into, out) for holds, target in options for hold in holds
                  for into, out in taking._ways(take, start, hold, True)]
         if not grips:
             raise taking._trouble(take, start, options[0][0], True)
         grips.sort(key=lambda grip: np.abs(grip[2][0] - start).max())
-        # Under the book where it was taken, if that is at the same parking place, and where it goes.
-        below = (pile_below(take) if there is here else []) + pile_below(options[0][1])
+        below = pile_below(take) if stays else []
         reached = False
         for hold, target, into, out in grips:
-            there_now = there.with_books(below, book_box(target))
-            finished = there.with_books([*below, book_box(target)])  # once the book is there
             try:
                 approach = away[:-1] + approaching.joint_path(start, into[0])
-                travel = []
-                if there is not here:
-                    travel = [("fold", taking.joint_path(out[-1], HOME, hold.book), None), ("drive", route, None)]
+                folding = None if stays else taking.joint_path(out[-1], HOME, hold.book)
+                placing = there._place(out[-1] if stays else HOME, hold, target, below)
             except PlanningError:
-                continue
-            carry_from = HOME if travel else out[-1]
-            for lower, back in there_now._ways(target, carry_from, hold, False):
                 reached = True
-                try:
-                    carry = there_now.joint_path(carry_from, lower[0], hold.book)
-                    home = finished.joint_path(back[-1], HOME) if return_home else None
-                except PlanningError:
-                    continue
-                down = "insert" if put.rack else "lay" if put.flat else "stand" if take.flat else "lower"
-                stages = [*before, ("approach", approach, None), ("reach", into, hold.actions[0]), ("lift", out, None),
-                          *travel, ("carry", carry, None), (down, lower, hold.actions[1]), ("retreat", back, None)]
-                if return_home:
-                    stages.append(("home", home, None))
-                return self._timed(stages), replace(put, flat=target.flat)
+                continue
+            if placing is None:
+                continue
+            stages = [("approach", approach, None), ("reach", into, hold.actions[0]), ("lift", out, None)]
+            stages += placing if stays else [("fold", folding, None)]
+            return self._timed(stages), target, None if stays else FINGERS.index(hold)
         if not reached:
-            raise there.with_books(below)._trouble(options[0][1], HOME, options[0][0], False)
+            raise there.with_books(below)._trouble(options[0][1].seen_from(there.base), HOME, options[0][0], False)
         raise PlanningError("The arm can reach both places, but found no collision-free way between them.", "put")
+
+    def place_book(self, joints, hold, put):
+        """Plans putting down the book in the folded arm, from where the robot now is. `hold` is from move_book."""
+        placing = self._place(np.asarray(joints, float), FINGERS[hold], put)
+        if placing is None:
+            raise self._trouble(put.seen_from(self.base), HOME, FINGERS, False)
+        return self._timed(placing)
+
+    def _place(self, start, hold, put, below=()):
+        """Stages from holding a book at `start` to the arm being home again, or None if `put` is out of reach."""
+        target = put.seen_from(self.base)
+        below = [*below, *pile_below(target)]
+        placing = self.with_books(below, book_box(target))
+        finished = self.with_books([*below, book_box(target)])  # once the book is there
+        trouble = None
+        for lower, back in placing._ways(target, start, hold, False):
+            try:
+                carry = placing.joint_path(start, lower[0], hold.book)
+                home = finished.joint_path(back[-1], HOME)
+            except PlanningError as e:
+                trouble = e
+                continue
+            name = "insert" if put.rack else "lay" if put.flat else "stand" if hold.actions[0] == "suck" else "lower"
+            return [("carry", carry, None), (name, lower, hold.actions[1]), ("retreat", back, None), ("home", home, None)]
+        if trouble:
+            raise trouble
+        return None
 
     def _trouble(self, place, start, holds, taking):
         """Why there is no way to `place`, as an exception."""

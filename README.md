@@ -1,7 +1,7 @@
 # Pick-Place-Robot
 
 A UR5e robot arm on a wheeled base carries books between a table and three storage racks around a room, in an HTML page with a Python server.
-It finds the books by their ArUco tags with simulated cameras. It started as a port of the
+It finds the books, and its own place in the room, by ArUco tags with simulated cameras. It started as a port of the
 pick-and-place tutorial from [Unity Robotics Hub](https://github.com/Unity-Technologies/Unity-Robotics-Hub),
 and needs neither Unity nor ROS.
 
@@ -23,7 +23,7 @@ Tests: `pip install -r requirements-dev.txt`, then `python -m pytest`.
 ## The cell
 
 The robot drives on two wheels, so it turns on the spot and goes straight. It has a parking place at the table and one in front
-of each rack, marked on the floor. It folds the arm before it drives, and the arm only works while the robot is parked.
+of each rack. It folds the arm before it drives, and the arm only works while the robot is parked.
 
 Each rack has five shelves with room for four books each, 60 places in all. Books stand in the racks with the spine out. On the table they stand, or lie in piles of up to five.
 
@@ -33,14 +33,31 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 
 - **All to racks** and **All to table** move every book. The button beside a book moves just that one.
 - The **Drive to** buttons send the robot to a parking place. **Go home** brings it back to the table.
+- **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
 - Books go to the emptiest rack unless you choose one.
 - Books go back to the table in piles, or standing if you choose so.
 - Drag a book to move it on the table, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
 
 Sizes and places are in `static/assets/cell.json`, which the page and the server both read. Restart the server after a change.
-To put a rack elsewhere, change its `position` (the middle of its front, x and y) and `angle` (the direction one faces when looking
+That file is the robot's map. To put a rack elsewhere, change its `position` (the middle of its front, x and y) and `angle` (the direction one faces when looking
 into it). Keep 0.6 m free around its parking place and the way there. Racks can also be added or taken away.
+
+## How the robot knows where it is
+
+It is not told. As with a real robot:
+
+- The wheels slip, so each drive goes up to 2 % too far or too short, turns up to 2.5 % wrong and drifts sideways.
+- It starts up to 3 cm and 3° off its parking place.
+- Each rack really stands up to 4 cm and 2° from where the map has it, differently each time the page loads.
+
+There are two tags on the front of each rack and of the table. The robot stops 0.6 m before a parking place, looks for them with the
+camera on its base and works out where it stands relative to them. It corrects its course, drives in and looks again. If it is then
+more than 3 cm or 2.6° off, it backs out and tries again. The small rest is measured, and the arm's motion is planned from there.
+If it does not see the tags where it expects them, it turns around until it does.
+
+The blue outline on the floor is where the robot thinks it is. The page also shows how far off that really is: in tests up to 9 cm
+after a drive, and about 1 mm once it has parked and looked.
 
 ## How the cameras work
 
@@ -52,7 +69,8 @@ Every book has a tag (4x4_50) on its top edge and the same one on its spine. Its
    In a pile it sees only the top book. How large the tag looks tells how high the pile is.
 2. The camera **on the gripper** reads the spine before the fingers grip a book, so it never takes the wrong one,
    and again after it has put the book down.
-3. The page keeps a list of what the robot put where. The camera above the table cannot see into the racks.
+3. The camera **on the base** sees the tags of the racks and the table, see above.
+4. The page keeps a list of what the robot put where. The camera above the table cannot see into the racks.
 
 The planner gets these positions, never the simulator's own. `tools/make_tags.py` draws the tags.
 
@@ -63,7 +81,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Kinematics (exact inverse), motion planning (RRT-Connect), timing | `server/kinematics.py`, `server/planner.py` (numpy) |
 | Driving: shortest way around the table and the racks | `server/drive.py` |
 | Places and collision boxes | `server/cell.py` |
-| Tag detection | `server/vision.py` (OpenCV) |
+| Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
 | Web server | `server/app.py` (aiohttp) |
 | 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
 | Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
@@ -77,7 +95,8 @@ Good to know:
 
 - The planner keeps the arm, the gripper and the carried book clear of the table, the racks, the other books and the arm itself.
 - Once the fingers or the suction cup touch a book it is attached to the gripper until the gripper opens. Friction is not simulated.
-- The base always knows exactly where it is. A real one would have to measure that, and correct for it at each rack.
+- The cameras are where the robot believes they are, and the arm goes exactly where it is told. On a real robot both have to be calibrated.
+- The robot does not see things lying on the floor or people in its way.
 - Joint speeds are limited to about half of what a real UR5e can do. This is a simulation, not a controller for a real robot.
 
 ## API
@@ -89,12 +108,16 @@ a book's centre, the direction from its spine to its opening edge, and for a boo
 For `put` that may be `"any"`; the answer's `flat` tells which it became. One move cannot take a lying book into a rack. `others` are the books to stay clear of.
 Without `base` the robot is at the table.
 The points of a `drive` stage also have a `"base"`.
-Without `take` and `put` it folds the arm, and drives to `"parking"` if that is given: `"table"` or the name of a rack. It answers 400 for malformed input and 422 when there is no motion,
+If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
+`{"joints", "base", "hold", "put", "others"}` to put the book down.
+`{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm. It answers 400 for malformed input and 422 when there is no motion,
 with an `error` text and a `target` (`"take"`, `"put"` or null) that says which place is the trouble.
 
 `POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
 `{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "level", "on_table"}]}`.
 `view=wrist` takes 640 x 480 and returns only `id`, `name` and `corners`.
+`view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
+the rack or table it was measured from, `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.

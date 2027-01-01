@@ -9,12 +9,13 @@ const SRGB = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
   return 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
 });
 
-/** The camera above the table and the one on the gripper, whose lens looks at the spine in front of it. */
-export async function createCameras({ renderer, scene }, tool, canvases) {
+/** The camera above the table, the one on the gripper, which sees the spine in front of it, and the one on the base. */
+export async function createCameras({ renderer, scene }, tool, base, canvases) {
   const { views } = await (await fetch('/static/assets/camera.json')).json();
   return {
     table: new TagCamera('table', renderer, scene, scene, canvases.table, views.table),
     wrist: new TagCamera('wrist', renderer, scene, tool, canvases.wrist, views.wrist),
+    base: new TagCamera('base', renderer, scene, base, canvases.base, views.base),
   };
 }
 
@@ -23,6 +24,7 @@ class TagCamera {
     const { width, height } = settings;
     Object.assign(this, { view, renderer, scene, canvas, width, height });
     this.detections = [];
+    this.location = null;  // where the robot is, as far as the base's camera can tell
     this.error = null;
     this.elapsed = 0;
     this.pending = null;
@@ -47,6 +49,7 @@ class TagCamera {
     this.picture = new OffscreenCanvas(width, height);
     canvas.width = width / 2;
     canvas.height = height / 2;
+    canvas.style.aspectRatio = `${width} / ${height}`;
   }
 
   async takePicture() {
@@ -82,9 +85,11 @@ class TagCamera {
       const reply = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(reply.error ?? `The server failed (${response.status}).`);
       this.detections = reply.detections;
+      this.location = reply.location ?? null;
       this.error = null;
     } catch (e) {
       this.detections = [];
+      this.location = null;
       this.error = e.message;
     }
     this.draw();

@@ -4,6 +4,7 @@
     "length": 0.5, "width": 0.42, "top": 0.15, "wheel": 0.07, "folded_radius": 0.57,
     "speed": 0.8, "acceleration": 0.8, "turn_speed": 1.5, "turn_acceleration": 2.5
   },
+  "landmarks": { "first_tag": 31, "tag": 0.1, "face": 0.125, "height": 0.5, "rack": 0.385, "table": 0.3 },
   "gripper": { "open": 0.1445, "hold": 0.4031, "shut": 0.8 },
   "suction": { "x": -0.08, "z": -0.085, "radius": 0.018 },
   "book": { "length": 0.15, "thickness": 0.045, "height": 0.21, "grip": 0.03, "cover_tag": 0.065 },
