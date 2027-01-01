@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import RAPIER from 'rapier';
 import { standRack } from './cell.js';
+import { Floor } from './floor.js';
 
 // Where the books on the table lie at the start, those lower in a pile first: pile, how crooked, and which cover is up.
 const ON_TABLE = [
@@ -44,6 +45,9 @@ const SLIP = { ahead: 0.02, turn: 0.025, drift: 0.02 };  // share of the way, sh
 const MIX = { swaps: 3, moves: 2 };  // what somebody does to the books in the racks
 const PUT_DOWN = { shift: 0.03, turn: 0.05 };            // m and rad that the robot starts off its parking place
 const off = (most) => (2 * Math.random() - 1) * most;
+const BRAKE = 0.5;                // s from full speed to standing still
+const WATCH = { every: 0.1, ahead: 2, step: 0.15 };  // s between looks at what the scanner sees, and how far ahead
+const GIVE_UP = 1.5;              // s of standing still before the robot looks for another way
 const FINGERS = /driver|spring_link|follower/;
 
 export async function createSimulation(robot, cell) {
@@ -99,6 +103,8 @@ class Simulation {
     this.belief = [0, 0, 0];                // where the robot thinks its base is. robot.pose is where it really is
     this.slip = null;                       // how the current drive goes wrong
     this.held = null;                       // { book, pose relative to the gripper } while holding one
+    this.floor = new Floor(robot, cell);    // what else is on the floor, and the scanner
+    this.isBlocked = () => false;           // whether something stands where the base is about to go, set by the page
     this.riding = new Map();                // book on the tray -> its pose relative to the base
     this.run = null;
     this.onStage = () => {};
@@ -416,12 +422,12 @@ class Simulation {
 
   // --- running a plan -------------------------------------------------------------
 
-  /** Plays the stages. Resolves to 'finished', or 'stopped' if interrupted. */
+  /** Plays the stages. Resolves to 'finished', to 'stopped' if interrupted, or to 'blocked' if something stays in the base's way. */
   play(stages) {
     this.stop();
     this.slip = null;
     return new Promise((resolve) => {
-      this.run = { stages, index: 0, time: 0, pause: 0, acted: false, resolve };
+      this.run = { stages, index: 0, time: 0, pause: 0, acted: false, resolve, rate: 1, blocked: false, looked: Infinity, stood: 0 };
       this.onStage(0);
     });
   }
@@ -432,9 +438,36 @@ class Simulation {
     run?.resolve('stopped');
   }
 
+  /** Lets the run wait for `seconds`. */
+  wait(seconds) {
+    const q = [...this.robot.angles];
+    return this.play([{ points: [{ t: 0, q }, { t: seconds, q }] }]);
+  }
+
+  /** Brakes while something is in the way of the base, and speeds up again when it is gone. */
+  mindTheWay(run, points) {
+    run.looked += STEP;
+    if (run.looked >= WATCH.every) {
+      const first = run.looked === Infinity;
+      run.looked = 0;
+      const poses = [];
+      for (let t = 0; t <= WATCH.ahead; t += WATCH.step) poses.push(sampleTrajectory(points, run.time + t, 'base'));
+      run.blocked = this.isBlocked(poses);
+      if (first && run.blocked) run.rate = 0;  // it stands still already
+    }
+    run.rate = THREE.MathUtils.clamp(run.rate + (run.blocked ? -1 : 1) * STEP / BRAKE, 0, 1);
+    run.stood = run.rate ? 0 : run.stood + STEP;
+    if (run.stood < GIVE_UP) return;
+    this.run = null;
+    run.resolve('blocked');
+  }
+
   advanceRun(fingersStopped) {
     const run = this.run;
-    run.time += STEP;
+    const driving = run.stages[run.index]?.points[0].base;
+    if (driving) this.mindTheWay(run, run.stages[run.index].points);
+    if (!this.run) return;
+    run.time += driving ? STEP * run.rate : STEP;
     if (run.index === run.stages.length) {
       if (this.books.every((book) => book.atRest) || run.time > SETTLE_TIMEOUT) {
         this.run = null;
@@ -482,6 +515,7 @@ class Simulation {
   }
 
   step() {
+    this.floor.step(STEP);
     const fingersStopped = this.moveFingers();
     if (this.run) this.advanceRun(fingersStopped);
     this.moveLinks();

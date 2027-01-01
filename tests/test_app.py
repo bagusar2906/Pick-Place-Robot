@@ -36,6 +36,17 @@ async def test_plan_home(client):
     assert [s["name"] for s in (await response.json())["stages"]] == ["home"]
 
 
+async def test_plan_drive_around_things(client):
+    box = [[-1.6 + 0.05 * i, 0.9] for i in range(5)]
+    body = {"joints": PLAN["joints"], "base": [-0.6, 1.62, 1.57], "drive": [-1.52, 0, 3.14]}
+    plain = await (await client.post("/api/plan", json=body)).json()
+    reply = await (await client.post("/api/plan", json=body | {"seen": box})).json()
+    assert plain["things"] == [] and len(reply["things"]) == 1
+    assert reply["stages"][0]["points"][-1]["t"] > plain["stages"][0]["points"][-1]["t"]
+    response = await client.post("/api/plan", json=body | {"seen": [[-1.52, 0], [-1.5, 0]]})
+    assert response.status == 422 and (await response.json())["target"] == "floor"
+
+
 async def test_plan_drive(client):
     response = await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-1, 0, 2], "drive": [-0.6, 1.62, 1.57]})
     (stage,) = (await response.json())["stages"]
@@ -51,7 +62,7 @@ async def test_base_view_without_tags(client):
 @pytest.mark.parametrize("change, status", [
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
-    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"scan": "attic"}, 400), ({"scan": "left"}, 422), ({"hold": True}, 400),
+    ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": [0, 0, 0], "seen": 3}, 400), ({"drive": [0, 0, 0], "seen": [[1]]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"scan": "attic"}, 400), ({"scan": "left"}, 422), ({"hold": True}, 400),
     ({"base": [-2.12, 0, 3.14]}, 422), ({"put": {"slot": 90}}, 400), ({"put": {"slot": "1"}}, 400),
     ({"put": {"spot": -1}}, 400), ({"put": {"spot": 1, "thickness": 0.06}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])

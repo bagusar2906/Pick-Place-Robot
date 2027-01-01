@@ -18,6 +18,7 @@ from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .ask import RACK_NAMES, NotUnderstood, ask, claude
 from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
+from .floor import find_things
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .sort import NoRoom, sort_moves
@@ -25,6 +26,7 @@ from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
 POSE_TIMEOUT = 2.0
+MOST_SEEN = 1000  # points from the scanner
 log = logging.getLogger("server")
 
 # Windows can map these to text/plain in its registry, and browsers then refuse to run them.
@@ -84,7 +86,7 @@ def read_place(value, name):
 
 async def plan(request):
     """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put"),
-    driving to a base pose ("drive"), looking along the shelves of a rack ("scan"), or without any of those folding the arm."""
+    driving to a base pose ("drive") around what the scanner has "seen" on the floor, looking along the shelves of a rack ("scan"), or without any of those folding the arm."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
@@ -93,6 +95,10 @@ async def plan(request):
         if hold is not None and (type(hold) is not int or hold not in (0, 1)):
             raise ValueError("hold must be what an earlier plan returned")
         goal = numbers(body["drive"], 3, "drive") if "drive" in body else None
+        seen = body.get("seen", [])
+        if not isinstance(seen, list) or len(seen) > MOST_SEEN:
+            raise ValueError(f"seen must be a list of at most {MOST_SEEN} points")
+        seen = [numbers(point, 2, "each point seen") for point in seen]
         rack = body.get("scan")
         if rack is not None and rack not in RACK_NAMES:
             raise ValueError(f"scan must be one of {', '.join(RACK_NAMES)}")
@@ -106,10 +112,12 @@ async def plan(request):
     except ValueError as e:
         return error(400, str(e))
 
+    things = find_things(seen) if goal else []
+
     def work():
         planner = Planner(request.app[ROBOT], others, base)
         if goal:
-            return planner.drive_to(joints, goal), put, None
+            return planner.drive_to(joints, goal, things), put, None
         if rack:
             return planner.scan(joints, rack), put, None
         if take:
@@ -120,9 +128,9 @@ async def plan(request):
         stages, put, holding = await asyncio.to_thread(work)
     except PlanningError as e:
         log.info("No plan: %s", e)
-        return web.json_response({"error": str(e), "target": e.target}, status=422)
+        return web.json_response({"error": str(e), "target": e.target, "things": things}, status=422)
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
-    return web.json_response({"stages": stages, "flat": put and put.flat, "hold": holding})
+    return web.json_response({"stages": stages, "flat": put and put.flat, "hold": holding, "things": things})
 
 
 async def detect(request):

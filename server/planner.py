@@ -15,6 +15,7 @@ import numpy as np
 
 from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, TRAY_BOX, Box, book_box, pile_below, to_base
 from .drive import drive
+from .floor import obstacle
 from .kinematics import Robot, rotation, translation
 from .vision import VIEWS, Camera
 
@@ -92,7 +93,7 @@ def finger_holds(thickness=THICKNESS):
 class PlanningError(Exception):
     """No motion exists, or none was found. The message is shown to the user.
 
-    `target` is "take" or "put" if the trouble is with reaching that place.
+    `target` is "take" or "put" if the trouble is with reaching that place, and "floor" if something stands in the way.
     """
 
     def __init__(self, message, target=None):
@@ -359,13 +360,18 @@ class Planner:
                 return path
         raise PlanningError("The arm is too close to something. Move it clear by hand, or reset the scene.")
 
-    def drive_to(self, joints, goal):
-        """Plans folding the arm, if it is not, and driving to the base pose `goal`."""
+    def drive_to(self, joints, goal, things=()):
+        """Plans folding the arm, if it is not, and driving to the base pose `goal`, around the `things` that floor.py found."""
         away = self._start(joints)
         stages = []
         if np.abs(away[0] - HOME).max() > 0.01:
             stages.append(("fold", away[:-1] + self.joint_path(away[-1], HOME), None))
-        points = drive(self.base, goal)
+        around = [obstacle(thing) for thing in things]
+        points = drive(self.base, goal, around)
+        if points is None and things and drive(self.base, goal):
+            if any(o.blocks(goal[:2], np.add(goal[:2], 1e-3)) for o in around):
+                raise PlanningError("Something stands where the robot has to go.", "floor")
+            raise PlanningError("Something is in the way, and there is no way around it.", "floor")
         if points is None:
             raise PlanningError("There is no way for the robot to drive there.")
         return self._timed([*stages, ("drive", points, None)])

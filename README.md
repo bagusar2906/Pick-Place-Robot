@@ -111,6 +111,19 @@ If it does not see the tags where it expects them, it turns around until it does
 The blue outline on the floor is where the robot thinks it is. The page also shows how far off that really is: in tests up to 9 cm
 after a drive, and about 1 mm once it has parked and looked.
 
+## Things in the way
+
+**Add a box** puts a box on the floor, **Let somebody walk** sends a person through the room. Drag either of them anywhere, also in
+front of the moving robot.
+
+A laser scanner in the base measures how far off things are all around, 7 cm above the floor (the red dots). The server fits the
+measurements to the racks of its map, since the wheels slip, and takes what is left for something new (`server/floor.py`). It plans the
+way around that, with room for the folded arm. The page draws that way in blue and a yellow outline around each thing.
+
+On the way the robot keeps looking 2 s ahead. If something is there it brakes, waits 1.5 s, and then plans another way from where it
+stands. If it stands too close to turn, it first backs off a little. If something stands where it has to go, or leaves no way around, it waits up to 20 s and then gives up with a message. With a book in
+the gripper it waits until the way is free, or until **Stop**.
+
 ## How the cameras work
 
 Every book has a tag (ArUco 4x4_1000) on its top edge and the same one on its spine. Its covers have tags of their own.
@@ -131,7 +144,8 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Part | Where |
 |---|---|
 | Kinematics (exact inverse), motion planning (RRT-Connect), timing | `server/kinematics.py`, `server/planner.py` (numpy) |
-| Driving: shortest way around the table and the racks | `server/drive.py` |
+| Driving: shortest way around the table, the racks and things on the floor | `server/drive.py` |
+| Finding things on the floor in what the scanner sees | `server/floor.py` |
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
@@ -139,6 +153,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Web server | `server/app.py` (aiohttp) |
 | 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
 | Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
+| Boxes, the person and the laser scanner | `static/js/floor.js` |
 | Cameras and controls | `static/js/camera.js`, `main.js` |
 | Messaging demo | `/messaging`, `static/js/messaging.js` |
 | Conversion of the robot model | `tools/build_robot.py` |
@@ -150,7 +165,9 @@ Good to know:
 - The planner keeps the arm, the gripper and the carried book clear of the table, the racks, the other books and the arm itself.
 - Once the fingers or the suction cup touch a book it is attached to the gripper until the gripper opens. Friction is not simulated.
 - The cameras are where the robot believes they are, and the arm goes exactly where it is told. On a real robot both have to be calibrated.
-- The robot does not see things lying on the floor or people in its way.
+- The scanner only minds the base while it drives. The arm does not stop for people beside a parked robot.
+- Things on the floor are not solid in the physics. Nothing but the scanner keeps the robot from driving through them.
+- The scanner takes anything within 15 cm of a rack or the table on the map for part of it (25 cm while it watches the way).
 - Joint speeds are limited to about half of what a real UR5e can do. This is a simulation, not a controller for a real robot.
 
 ## API
@@ -166,8 +183,10 @@ The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
 `{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
 `{"joints", "base", "scan": rack}` passes the gripper's camera along the shelves of a rack: one stage `look` for each.
-`{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm. It answers 400 for malformed input and 422 when there is no motion,
-with an `error` text and a `target` (`"take"`, `"put"` or null) that says which place is the trouble.
+`{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm.
+A drive goes around what the scanner has `"seen"`, a list of up to 1000 points [x, y] in the room. The answer lists those `"things"` as
+`{"centre", "yaw", "half"}`, rectangles with half their length and width. The planner answers 400 for malformed input and 422 when there is no motion,
+with an `error` text and a `target` (`"take"`, `"put"`, `"floor"` if something is in the way, or null) that says which place is the trouble.
 
 `POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
 `{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table"}]}`.

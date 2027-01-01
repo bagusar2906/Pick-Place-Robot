@@ -17,6 +17,10 @@ const PILE_LIFT = 0.002;
 const APPROACH = 0.6;    // m in front of a parking place, where the robot stops to look at the tags
 const PARKED = { shift: 0.03, turn: 0.045 };  // how well it has to park, in m and rad
 const FETCH = 5;         // books that one click brings to the table
+const ROOM = 0.57;       // m from the middle of the base that have to stay free: the folded arm turns in there
+const ON_MAP = 0.25;     // m around the racks and the table in which the scanner sees those
+const PATIENCE = 20;     // s to wait for something to get out of the way
+const DRAWN = 1;         // layer of what is drawn for the user only. The robot's cameras do not see it
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
@@ -37,6 +41,15 @@ async function main() {
     ...cell.realSides.map((side) => standRack(makeRack(cell), side)));
   const marked = [{ angle: 0, position: [cell.table.x[0], 0] }, ...cell.realSides];
   viewer.scene.add(...await Promise.all(marked.map(async (side, i) => standRack(await makeLandmarks(cell.landmarks, i), side))));
+  viewer.scene.add(sim.floor.group);
+  const laser = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xff3b30, size: 0.035 }));  // what the scanner sees
+  laser.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * 360), 3));
+  laser.frustumCulled = false;
+  laser.layers.set(DRAWN);
+  viewer.camera.layers.enable(DRAWN);
+  robot.base.add(laser);
+  const plans = new THREE.Group();  // the way the robot means to drive, and what it drives around
+  viewer.scene.add(plans);
   const ghost = makeOutline(cell.base);  // where the robot thinks it is
   viewer.scene.add(ghost);
   const { model: chassis, wheels } = makeBase(cell.robot, cell.base);
@@ -84,6 +97,12 @@ async function main() {
   });
 
   const raycaster = new THREE.Raycaster();
+  /** The box or person on the floor that the mouse points at. These can be moved at any time, also in front of the robot. */
+  function pointedThing() {
+    let object = raycaster.intersectObjects([robot.base, ...sim.books.map((book) => book.object), sim.floor.group])[0]?.object;
+    while (object && !object.userData.thing) object = object.parent;
+    return object?.userData.thing;
+  }
   let drag = null;
   function aim(event) {
     const box = viewer.canvas.getBoundingClientRect();
@@ -100,28 +119,35 @@ async function main() {
   viewer.canvas.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     aim(event);
-    const book = pointedBook();
-    if (!book) return;
-    const from = book.object.position;
+    const thing = pointedThing();
+    const book = thing ? null : pointedBook();
+    if (!thing && !book) return;
+    const from = (thing ?? book).object.position;
     const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -from.z);
     const start = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
     if (!start) return;
-    drag = { book, plane, dx: from.x - start.x, dy: from.y - start.y, turn: book.turn };
+    drag = { thing, book, plane, dx: from.x - start.x, dy: from.y - start.y, turn: book?.turn };
+    if (thing) thing.grabbed = true;
     viewer.controls.enabled = false;
     viewer.canvas.setPointerCapture(event.pointerId);
   }, true);
   viewer.canvas.addEventListener('pointermove', (event) => {
     aim(event);
     if (!drag) {
-      viewer.canvas.style.cursor = event.buttons === 0 && pointedBook() ? 'grab' : '';
+      viewer.canvas.style.cursor = event.buttons === 0 && (pointedThing() || pointedBook()) ? 'grab' : '';
       return;
     }
     viewer.canvas.style.cursor = 'grabbing';
     const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3());
-    if (point && !busy()) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
+    if (point && drag.thing) sim.floor.place(drag.thing, point.x + drag.dx, point.y + drag.dy);
+    else if (point && !busy()) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
   });
   for (const type of ['pointerup', 'pointercancel']) {
-    viewer.canvas.addEventListener(type, () => { drag = null; viewer.controls.enabled = true; });
+    viewer.canvas.addEventListener(type, () => {
+      if (drag?.thing) drag.thing.grabbed = false;
+      drag = null;
+      viewer.controls.enabled = true;
+    });
   }
 
   // --- arm ------------------------------------------------------------------------
@@ -182,7 +208,7 @@ async function main() {
     const reply = await response.json().catch(() => ({}));
     if (!response.ok) {
       const error = new Error(reply.error ?? `The server failed (${response.status}).`);
-      throw Object.assign(error, { noMotion: response.status === 422, target: reply.target });
+      throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things });
     }
     return reply;
   }
@@ -241,14 +267,112 @@ async function main() {
     return fix.tags === 2 ? fix.at : null;
   }
 
+  // --- driving around things -------------------------------------------------------
+  // The scanner in the base sees what stands on the floor. The server plans around what is not on its map. On the way the
+  // robot goes on looking, brakes if something is where it is about to go, and plans again if that stays there.
+
+  /** Points seen by the scanner, in the room as far as the robot knows where it is. */
+  function scanRoom() {
+    const [x, y, heading] = sim.belief, c = Math.cos(heading), s = Math.sin(heading);
+    return sim.floor.scan().map(([a, b]) => [x + c * a - s * b, y + s * a + c * b]);
+  }
+
+  const { table, rack } = cell;
+  const mapped = [
+    { x: (table.x[0] + table.x[1]) / 2, y: (table.y[0] + table.y[1]) / 2, turn: 0, half: [(table.x[1] - table.x[0]) / 2, (table.y[1] - table.y[0]) / 2] },
+    ...rack.sides.map(({ angle, position: [x, y] }) => {
+      const turn = angle / DEGREES, middle = rack.depth / 2;
+      return { x: x + middle * Math.cos(turn), y: y + middle * Math.sin(turn), turn, half: [middle, rack.width / 2] };
+    })];
+  const isOnMap = ([px, py]) => mapped.some(({ x, y, turn, half }) => {
+    const c = Math.cos(turn), s = Math.sin(turn), dx = px - x, dy = py - y;
+    return Math.abs(c * dx + s * dy) < half[0] + ON_MAP && Math.abs(c * dy - s * dx) < half[1] + ON_MAP;
+  });
+
+  sim.isBlocked = (poses) => {
+    const [[x0, y0, turn0]] = poses;
+    return scanRoom().some((point) => {
+      const now = Math.hypot(point[0] - x0, point[1] - y0);
+      if (now > 2.5 || isOnMap(point)) return false;
+      return poses.some(([x, y, turn]) => {
+        const then = Math.hypot(point[0] - x, point[1] - y);
+        // Away from something that is too close already is fine, but not turning beside it.
+        return then < ROOM && (then < now - 0.01 || Math.abs(turn - turn0) > 0.05);
+      });
+    });
+  };
+
+  function showWay(stages, things) {
+    plans.clear();
+    const line = (points, color) => {
+      const drawn = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(points.map(([x, y]) => new THREE.Vector3(x, y, 0.012))), new THREE.LineBasicMaterial({ color }));
+      drawn.layers.set(DRAWN);
+      plans.add(drawn);
+    };
+    for (const { points } of stages) if (points[0].base) line(points.map(({ base }) => base), 0x35c2ff);
+    for (const { centre, yaw, half } of things) {
+      const c = Math.cos(yaw), s = Math.sin(yaw), a = half[0] + 0.03, b = half[1] + 0.03;
+      line([[-a, -b], [a, -b], [a, b], [-a, b], [-a, -b]].map(([u, v]) => [centre[0] + c * u - s * v, centre[1] + s * u + c * v]), 0xffb020);
+    }
+  }
+
+  /** Goes straight back from something that is too close to turn beside it, forwards if it is behind. */
+  async function backOff(seen) {
+    const [x, y, heading] = sim.belief;
+    const near = scanRoom().filter((point) => !isOnMap(point)).map(([px, py]) => [px - x, py - y])
+      .sort((a, b) => Math.hypot(...a) - Math.hypot(...b))[0];
+    const room = near ? Math.hypot(...near) : Infinity;
+    if (room > ROOM + 0.05) return;
+    const way = (near[0] * Math.cos(heading) + near[1] * Math.sin(heading) > 0 ? -1 : 1) * Math.max(0.1, ROOM + 0.1 - room);
+    const back = [x + way * Math.cos(heading), y + way * Math.sin(heading), heading];
+    try {
+      await sim.play((await requestPlan({ drive: back, others: othersThan(null, seen) })).stages);
+    } catch (e) {
+      console.warn('No room to back off:', e.message);
+    }
+  }
+
+  /** Drives to a base pose, around what is in the way. Resolves to false if stopped. */
+  async function driveTo(pose, seen, current) {
+    const doing = $('status').textContent;
+    for (let waited = 0; ;) {
+      let trouble = null;
+      try {
+        const { stages, things } = await requestPlan({ drive: pose, seen: scanRoom(), others: othersThan(null, seen) });
+        if (current.stopped) return false;
+        showWay(stages, things);
+        setStatus(things.length && waited ? 'Driving around what is in the way…' : doing);
+        showStages(stages);
+        sim.firstStage = 0;
+        const end = await sim.play(stages);
+        if (current.stopped || end === 'stopped') return false;
+        if (end === 'finished') return true;
+        setStatus('Something is in the way. Looking for another way…');
+        await backOff(seen);
+        if (current.stopped) return false;
+        waited += 1;
+      } catch (e) {
+        if (e.target !== 'floor') throw e;
+        showWay([], e.things);
+        trouble = e;
+      }
+      // With a book in the gripper it waits on, since it could do nothing else with its hand full. There is always Stop.
+      if (waited > PATIENCE && !sim.held) throw new Error(trouble?.message ?? 'Something stays in the way of the robot.');
+      if (!trouble) continue;
+      setStatus(`${trouble.message} Waiting for it to go away…`);
+      if (await sim.wait(1) !== 'finished' || current.stopped) return false;
+      waited += 1;
+    }
+  }
+
   /** Drives to the parking place `name` and makes sure by its tags that it stands there. Resolves to false if stopped. */
   async function park(name, seen, current) {
     const goal = cell.parking.find((at) => at.name === name);
     steady = null;
     // The arm may be in front of the camera on the base.
     if (!isHome() && !sim.held && !await goHome(seen, current)) return false;
-    const driveBase = async (x, y, turn) => playAll(
-      (await requestPlan({ drive: [x, y, turn], others: othersThan(null, seen) })).stages, current);
+    const driveBase = (...pose) => driveTo(pose, seen, current);
     const title = name === 'table' ? 'table' : `${name} rack`;
     let at = await findPlace();
     for (let tries = 0; tries < 4; tries++) {
@@ -460,6 +584,7 @@ async function main() {
     sim.setSuction(false);
     setStatus('Looking…');
     steady = null;
+    plans.clear();
     const fold = async () => {
       if (!current.stopped && !sim.held && !isHome()) await goHome(await look(cameras.table), current);
     };
@@ -472,6 +597,7 @@ async function main() {
       setStatus(e.message, true);
     } finally {
       if (job === current) job = null;
+      plans.clear();
     }
   }
 
@@ -683,6 +809,15 @@ async function main() {
     setStatus('Somebody pushed the robot. It does not know that yet.');
   });
 
+  $('add-box').addEventListener('click', () => {
+    if (!sim.floor.addBox()) setStatus('There is no room for another box. Drag one of them, or clear the floor.', true);
+  });
+  $('person').addEventListener('click', () => {
+    if (sim.floor.person) sim.floor.remove(sim.floor.person);
+    else sim.floor.addPerson();
+  });
+  $('clear-floor').addEventListener('click', () => sim.floor.clear());
+
   const bookRows = sim.books.map((book) => {
     const row = document.createElement('li');
     row.innerHTML = '<div><strong></strong><small></small></div><button></button>';
@@ -754,6 +889,12 @@ async function main() {
   // --- every frame ----------------------------------------------------------------
 
   function refreshPanel() {
+    $('person').textContent = sim.floor.person ? 'Send them away' : 'Let somebody walk';
+    $('clear-floor').disabled = !sim.floor.things.length;
+    const scanned = sim.floor.scan(), { position } = laser.geometry.attributes;
+    scanned.forEach(([x, y], i) => position.setXYZ(i, x, y, 0.07));
+    position.needsUpdate = true;
+    laser.geometry.setDrawRange(0, scanned.length);
     const locked = busy();
     $('moves').hidden = locked;
     $('stop').hidden = !locked;

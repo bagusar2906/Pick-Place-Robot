@@ -17,11 +17,12 @@ RACK_ROOM = BASE["folded_radius"] + 0.03
 
 
 class Obstacle:
-    """A rectangle on the floor that the middle of the base must stay out of."""
+    """A rectangle on the floor that the middle of the base must stay out of: a thing and `room` around it."""
 
-    def __init__(self, centre, yaw, half):
+    def __init__(self, centre, yaw, half, room=0.0):
         c, s = math.cos(yaw), math.sin(yaw)
-        self.centre, self.axes, self.half = np.asarray(centre, float), np.array([[c, s], [-s, c]]), np.asarray(half, float)
+        self.centre, self.axes, self.half = np.asarray(centre, float), np.array([[c, s], [-s, c]]), np.add(half, room)
+        self.room = room
 
     def corners(self):
         """Points to drive around, just outside."""
@@ -40,26 +41,52 @@ class Obstacle:
             enter, leave = max(enter, near), min(leave, far)
         return enter < leave - 1e-9
 
+    def distances(self, a, b):
+        """How far the thing is at points along the straight way from a to b."""
+        beyond = np.abs((np.linspace(a, b, 40) - self.centre) @ self.axes.T) - (self.half - self.room)
+        return np.linalg.norm(np.maximum(beyond, 0), axis=1)
+
+    def leads_closer(self, a, b):
+        """Whether the robot gets closer to the thing on the straight way from a to b."""
+        distances = self.distances(a, b)
+        return distances.min() < distances[0] - 0.01
+
+
+class RoundedObstacle(Obstacle):
+    """The same with round corners: nowhere more than `room` from the thing."""
+
+    def corners(self):
+        reach = (self.room + 0.02) / math.cos(math.pi / 8)
+        turns = [math.pi / 8, 3 * math.pi / 8]
+        return [self.centre + ((self.half - self.room) + (reach * math.cos(t), reach * math.sin(t))) * (a, b) @ self.axes
+                for a in (-1, 1) for b in (-1, 1) for t in turns]
+
+    def blocks(self, a, b):
+        return super().blocks(a, b) and self.distances(a, b).min() < self.room
+
 
 def _obstacles():
     (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
-    found = [Obstacle(((x0 + x1) / 2, (y0 + y1) / 2), 0, ((x1 - x0) / 2 + TABLE_ROOM, (y1 - y0) / 2 + TABLE_ROOM))]
+    found = [Obstacle(((x0 + x1) / 2, (y0 + y1) / 2), 0, ((x1 - x0) / 2, (y1 - y0) / 2), TABLE_ROOM)]
     size = CELL["rack"]
     for rack in RACKS:
         centre = rack.origin[:2] + rack.direction[:2] * size["depth"] / 2
-        found.append(Obstacle(centre, rack.yaw, (size["depth"] / 2 + RACK_ROOM, size["width"] / 2 + RACK_ROOM)))
+        found.append(Obstacle(centre, rack.yaw, (size["depth"] / 2, size["width"] / 2), RACK_ROOM))
     return found
 
 
 OBSTACLES = _obstacles()
 
 
-def find_way(start, goal):
-    """The shortest way from start to goal (x, y) as a list of points, or None. Dijkstra over the obstacles' corners."""
+def find_way(start, goal, things=()):
+    """The shortest way from start to goal (x, y) as a list of points, or None. Dijkstra over the obstacles' corners.
+
+    `things` are obstacles that are not on the map."""
+    obstacles = [*OBSTACLES, *things]
     # If the robot stands a little too close to something, it may still drive away from that.
-    beside = [o for o in OBSTACLES if o.blocks(start, np.add(start, 1e-3))]
-    clear = lambda i, a, b: not any(o.blocks(a, b) for o in OBSTACLES if i or o not in beside)
-    points = [np.array(start, float), np.array(goal, float), *(c for o in OBSTACLES for c in o.corners())]
+    beside = [o for o in obstacles if o.blocks(start, np.add(start, 1e-3))]
+    clear = lambda i, a, b: not any(o.leads_closer(a, b) if not i and o in beside else o.blocks(a, b) for o in obstacles)
+    points = [np.array(start, float), np.array(goal, float), *(c for o in obstacles for c in o.corners())]
     best, previous, queue = {0: 0.0}, {}, [(0.0, 0)]
     while queue:
         cost, i = heapq.heappop(queue)
@@ -90,9 +117,9 @@ def ramp(distance, speed, acceleration):
     return t, covered
 
 
-def drive(start, goal):
+def drive(start, goal, things=()):
     """A timed drive between two base poses, as [{"t", "base"}], or None if there is no way."""
-    way = find_way(start[:2], goal[:2])
+    way = find_way(start[:2], goal[:2], things)
     if way is None:
         return None
     time, (x, y, heading) = 0.0, start

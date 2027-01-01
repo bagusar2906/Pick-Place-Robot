@@ -35,7 +35,7 @@
   </main>
   <aside>
     <h1>Book-shelving robot</h1>
-    <p class="hint">A UR5e on a wheeled base carries books between piles on the table and three bookcases around the room, and finds them by their ArUco tags. Its wheels slip, so it finds its own place by the tags on the racks and the table. A suction cup stands them up and lays them down. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
+    <p class="hint">A UR5e on a wheeled base carries books between piles on the table and three bookcases around the room, and finds them by their ArUco tags. Its wheels slip, so it finds its own place by the tags on the racks and the table. A suction cup stands them up and lays them down. It drives around what stands on the floor. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
 
     <h2>Ask the robot</h2>
     <form id="ask" class="ask">
@@ -80,6 +80,14 @@
     <div class="row" id="drives"></div>
     <p class="hint" id="where"></p>
     <button id="push">Push the robot</button>
+
+    <h2>In the way</h2>
+    <div class="row">
+      <button id="add-box">Add a box</button>
+      <button id="person">Let somebody walk</button>
+      <button id="clear-floor">Clear the floor</button>
+    </div>
+    <p class="hint" style="margin-top:8px">The laser scanner in the base sees the red dots. Drag a box or the person anywhere, also in front of the moving robot.</p>
 
     <h2>Arm</h2>
     <div id="joints"></div>
