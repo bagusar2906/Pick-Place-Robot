@@ -52,8 +52,8 @@ async def test_base_view_without_tags(client):
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
     ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"hold": True}, 400),
-    ({"base": [-2.12, 0, 3.14]}, 422), ({"put": {"slot": 60}}, 400), ({"put": {"slot": "1"}}, 400),
-    ({"put": {"spot": -1}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
+    ({"base": [-2.12, 0, 3.14]}, 422), ({"put": {"slot": 90}}, 400), ({"put": {"slot": "1"}}, 400),
+    ({"put": {"spot": -1}}, 400), ({"put": {"spot": 1, "thickness": 0.06}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
 async def test_bad_plans(client, change, status):
     response = await client.post("/api/plan", json=PLAN | change)

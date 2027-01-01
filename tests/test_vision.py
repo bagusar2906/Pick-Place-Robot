@@ -1,11 +1,12 @@
+import json
 import math
 
 import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, LANDMARKS, PARKING, SPOTS, TABLE, THICKNESS, Place, to_base
-from server.vision import COVER_TAG_SIZE, DICTIONARY, TAG_SIZE, Vision
+from server.cell import CELL, HEIGHT, LANDMARKS, PARKING, SPOTS, TABLE, Place, tag_size, thickness_of, to_base
+from server.vision import COVER_TAG_SIZE, DICTIONARY, Vision
 
 TOP = TABLE["top"] + HEIGHT
 
@@ -27,7 +28,7 @@ def photo(camera, tags, noise=3):
     for tag, (centre, right, up) in tags:
         face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(DICTIONARY, tag, 192), *[24] * 4,
                                   cv2.BORDER_CONSTANT, value=255)
-        half = (CELL["landmarks"]["tag"] if tag > 30 else COVER_TAG_SIZE if tag > 9 else TAG_SIZE) / 2 * 240 / 192
+        half = (CELL["landmarks"]["tag"] if tag > 300 else COVER_TAG_SIZE if tag > 99 else tag_size(thickness_of(tag))) / 2 * 240 / 192
         world = [np.add(centre, np.multiply(right, u) + np.multiply(up, v))
                  for u, v in ((-half, half), (half, half), (half, -half), (-half, -half))]
         target = ((camera.to_pixels(world) + 0.5) * scale - 0.5).astype(np.float32)
@@ -36,7 +37,9 @@ def photo(camera, tags, noise=3):
         size = image.shape[::-1]
         mask = cv2.warpPerspective(np.full_like(face, 255), matrix, size)
         image = np.where(mask > 127, cv2.warpPerspective(face, matrix, size, flags=cv2.INTER_AREA), image)
-    image = cv2.resize(image, camera.size, interpolation=cv2.INTER_AREA).astype(float)
+    # Light is what blurs, not the grey values of the picture.
+    light = cv2.resize((image / 255) ** 2.2, camera.size, interpolation=cv2.INTER_AREA)
+    image = 255 * light ** (1 / 2.2)
     image += np.random.default_rng(0).normal(0, noise, image.shape)
     return cv2.imencode(".jpg", image.clip(0, 255).astype(np.uint8))[1].tobytes()
 
@@ -70,26 +73,39 @@ def test_wrist_camera_reads_the_spine(vision, side):
     assert found["id"] == 4 and "position" not in found
 
 
-@pytest.mark.parametrize("level", range(1, 6))
-@pytest.mark.parametrize("flat, tens, side", [("front", 10, 1), ("back", 20, -1)])
-def test_finds_the_top_of_a_pile(vision, level, flat, tens, side):
+@pytest.mark.parametrize("below", [0, 0.03, 0.045, 0.077, 0.12, 0.18])
+@pytest.mark.parametrize("flat, hundreds, side", [("front", 100, 1), ("back", 200, -1)])
+def test_measures_the_height_of_a_pile(vision, below, flat, hundreds, side):
     for x, y, yaw in ((0.63, -0.35, -0.5), (0.75, 0.3, 2.0)):
-        place = Place((x, y, TABLE["top"] + (level - 0.5) * THICKNESS), yaw, flat=flat)
+        place = Place((x, y, TABLE["top"] + below + thickness_of(3) / 2), yaw, flat=flat)
         book = place.pose()
-        tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, THICKNESS / 2)
-        (found,) = vision.detect(photo(vision.cameras["table"], [(tens + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
-        assert (found["id"], found["flat"], found["level"], found["on_table"]) == (3, flat, level, True)
-        assert math.dist(found["position"], place.position) < 0.002
+        tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2)
+        (found,) = vision.detect(photo(vision.cameras["table"], [(hundreds + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
+        json.dumps(found)  # the web server has to send it
+        assert (found["id"], found["flat"], found["on_pile"], found["on_table"]) == (3, flat, below > 0, True)
+        assert found["thickness"] == thickness_of(3) and math.dist(found["position"][:2], place.position[:2]) < 0.002
+        assert abs(found["position"][2] - place.position[2]) < (0.004 if below else 1e-5)
         assert abs(math.remainder(found["yaw"] - yaw, 2 * math.pi)) < math.radians(2)
 
 
 def test_one_entry_for_a_book_seen_twice(vision):
     """A book that lies: its cover, and its top edge, which faces sideways."""
-    place = Place((0.63, -0.3, TABLE["top"] + THICKNESS / 2), 0, flat="front")
+    place = Place((0.63, -0.3, TABLE["top"] + thickness_of(3) / 2), 0, flat="front")
     book = place.pose()
-    cover = (book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, THICKNESS / 2), book[:3, 0], book[:3, 2])
-    (found,) = vision.detect(photo(vision.cameras["table"], [(13, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
+    cover = (book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2), book[:3, 0], book[:3, 2])
+    (found,) = vision.detect(photo(vision.cameras["table"], [(103, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
     assert found["flat"] == "front" and found["on_table"]
+
+
+@pytest.mark.parametrize("number", range(1, 8))
+def test_reads_the_tag_of_any_thickness(vision, number):
+    (found,) = vision.detect(photo(vision.cameras["table"], [(number, flat(0.95, 0.35, 0.7))]))
+    assert found["thickness"] == thickness_of(number) and math.dist(found["position"][:2], (0.95, 0.35)) < 0.0015
+
+
+def test_notices_a_book_at_an_impossible_height(vision):
+    (found,) = vision.detect(photo(vision.cameras["table"], [(101, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))]))
+    assert not found["on_table"]
 
 
 def test_empty_table(vision):
@@ -137,7 +153,7 @@ def test_finds_the_base_well_enough_to_park_from_further_away(vision):
 
 
 def test_one_tag_is_reported_as_one(vision):
-    _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(PARKING["left"], ["left"], hidden=[33])))
+    _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(PARKING["left"], ["left"], hidden=[303])))
     assert location is None or location["tags"] == 1
 
 
@@ -146,4 +162,4 @@ def test_no_location_without_landmarks(vision):
 
 
 def test_the_other_cameras_leave_the_landmarks_out(vision):
-    assert vision.detect(photo(vision.cameras["table"], [(33, flat(0.76, 0, 0))])) == []
+    assert vision.detect(photo(vision.cameras["table"], [(303, flat(0.76, 0, 0))])) == []

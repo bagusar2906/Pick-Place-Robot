@@ -17,26 +17,28 @@
 </head>
 <body>
   <main id="view" aria-label="3D view of the robot, the table, the racks and the books">
+    <button id="toggle-cameras" aria-expanded="true" aria-controls="cameras">Hide cameras</button>
     <div id="cameras">
       <figure>
+        <button title="Drag to move, click to hide or show" data-camera="table" aria-expanded="true" aria-controls="table-camera">Table</button>
         <canvas id="table-camera" role="img" aria-label="Picture from above the table with the detected tags outlined"></canvas>
-        <figcaption>Above the table</figcaption>
       </figure>
-      <figure class="small">
+      <figure>
+        <button title="Drag to move, click to hide or show" data-camera="wrist" aria-expanded="true" aria-controls="wrist-camera">Gripper</button>
         <canvas id="wrist-camera" role="img" aria-label="Picture from the gripper with the detected tags outlined"></canvas>
-        <figcaption>On the gripper</figcaption>
       </figure>
-      <figure class="small">
+      <figure>
+        <button title="Drag to move, click to hide or show" data-camera="base" aria-expanded="true" aria-controls="base-camera">Base</button>
         <canvas id="base-camera" role="img" aria-label="Picture from the base with the tags of the racks and the table outlined"></canvas>
-        <figcaption>On the base</figcaption>
       </figure>
     </div>
   </main>
   <aside>
     <h1>Book-shelving robot</h1>
-    <p class="hint">A UR5e on a wheeled base carries books between piles on the table and three racks around the room, and finds them by their ArUco tags. Its wheels slip, so it finds its own place by the tags on the racks and the table. A suction cup stands them up and lays them down. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
+    <p class="hint">A UR5e on a wheeled base carries books between piles on the table and three bookcases around the room, and finds them by their ArUco tags. Its wheels slip, so it finds its own place by the tags on the racks and the table. A suction cup stands them up and lays them down. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
 
     <h2>Books</h2>
+    <p class="hint" id="count"></p>
     <ul id="seen"></ul>
     <label class="choice"><span>Put books in</span>
       <select id="rack"><option value="">any rack</option></select>
@@ -45,8 +47,8 @@
       <select id="table-mode"><option value="pile">in piles</option><option value="stand">standing</option></select>
     </label>
     <div class="row" id="moves">
-      <button id="to-racks" class="primary" disabled>All to racks</button>
-      <button id="to-table" disabled>All to table</button>
+      <button id="to-racks" class="primary" disabled>Fill the racks</button>
+      <button id="to-table" disabled>Bring 5 books</button>
     </div>
     <button id="stop" class="primary" hidden>Stop</button>
     <div id="status" role="status">Loading the robot…</div>

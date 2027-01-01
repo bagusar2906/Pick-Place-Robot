@@ -3,13 +3,29 @@ import * as THREE from 'three';
 import RAPIER from 'rapier';
 import { standRack } from './cell.js';
 
-export const BOOKS = [
-  { id: 1, title: 'Atlas', color: 0xb23a48, pile: 0, level: 1, tilt: 0.05, flat: 'front' },
-  { id: 2, title: 'Robotics', color: 0x2a6f97, pile: 0, level: 2, tilt: -0.08, flat: 'back' },
-  { id: 3, title: 'Botany', color: 0x3c7a4e, pile: 0, level: 3, tilt: 0.1, flat: 'front' },
-  { id: 4, title: 'Poems', color: 0x7b4b94, pile: 1, level: 1, tilt: -0.05, flat: 'front' },
-  { id: 5, title: 'Cooking', color: 0xc9762b, pile: 1, level: 2, tilt: 0.1, flat: 'front' },
-];  // where the book lies at the start: pile, level from 1, how crooked, and which cover is up
+// Where the books on the table lie at the start, those lower in a pile first: pile, how crooked, and which cover is up.
+const ON_TABLE = [
+  { pile: 0, tilt: 0.05, flat: 'front' },
+  { pile: 0, tilt: -0.08, flat: 'back' },
+  { pile: 0, tilt: 0.1, flat: 'front' },
+  { pile: 1, tilt: -0.05, flat: 'front' },
+  { pile: 1, tilt: 0.1, flat: 'front' },
+];
+const SUBJECTS = [
+  'Atlas', 'Robotics', 'Botany', 'Poems', 'Cooking', 'Physics', 'History', 'Music', 'Gardens', 'Chess',
+  'Oceans', 'Painting', 'Algebra', 'Birds', 'Bridges', 'Trains', 'Stars', 'Law', 'Rivers', 'Fables',
+  'Optics', 'Maps', 'Ceramics', 'Logic', 'Weather', 'Insects', 'Sailing', 'Theatre', 'Geology', 'Bread',
+];
+const COLORS = [0xb23a48, 0x2a6f97, 0x3c7a4e, 0x7b4b94, 0xc9762b, 0x27364f, 0x8c2f39, 0x4f7d7a, 0xa98528, 0x5a4a78, 0x6b7f3a];
+
+/** As many books as the racks can hold. The first of them start on the table. */
+const makeBooks = (count, { thicknesses }) => Array.from({ length: count }, (_, i) => {
+  const volume = Math.floor(i / SUBJECTS.length);
+  return {
+    id: i + 1, title: SUBJECTS[i % SUBJECTS.length] + ['', ' II', ' III', ' IV'][volume], color: COLORS[i % COLORS.length],
+    thickness: thicknesses[i % thicknesses.length], start: ON_TABLE[i],
+  };
+});
 
 const STEP = 1 / 120;
 const GRIP_SPEED = 0.6;           // rad/s
@@ -17,6 +33,7 @@ const STAGE_PAUSE = 0.15;         // s, after each stage
 const SETTLE_TIMEOUT = 2;         // s, for the books to come to rest at the end
 const STOPPED = 0.01;             // m/s, below this a book counts as at rest
 const SEATED = 0.015;             // m, a book this close to a slot's centre stands in it
+const CUP_GIVE = 0.008;           // m, how far off the cup may be and still seal: it is soft
 const EDGE = 0.09;                // m, kept between a book's centre and the table's edge
 // How badly the base drives: what the wheels really do compared with what they count.
 const SLIP = { ahead: 0.02, turn: 0.025, drift: 0.02 };  // share of the way, share of the turn, rad per m
@@ -31,8 +48,7 @@ export async function createSimulation(robot, cell) {
 
 class Book {
   constructor(info, body) {
-    const { id, title, color } = info;
-    Object.assign(this, { id, title, color, start: info, body, name: `BOOK-${String(info.id).padStart(3, '0')}` });
+    Object.assign(this, info, { body, name: `BOOK-${String(info.id).padStart(3, '0')}` });
     this.object = new THREE.Object3D();  // follows the physics body
   }
 
@@ -96,11 +112,11 @@ class Simulation {
       for (const { size, centre } of cell.rackBoxes) this.addSolid(size, centre, frame);
     }
 
-    const { length, thickness, height } = cell.book;
-    this.books = BOOKS.map((info) => {
+    const { length, height } = cell.book;
+    this.books = makeBooks(cell.slots.length, cell.book).map((info) => {
       const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCcdEnabled(true));
       this.world.createCollider(
-        RAPIER.ColliderDesc.cuboid(length / 2, thickness / 2, height / 2).setFriction(0.6).setMass(0.6), body);
+        RAPIER.ColliderDesc.cuboid(length / 2, info.thickness / 2, height / 2).setFriction(0.6).setMass(0.6), body);
       return new Book(info, body);
     });
 
@@ -138,15 +154,25 @@ class Simulation {
     this.robot.setGrip(this.cell.gripper.open);
     this.moveLinks(true);
     this.sucking = false;
+    // Every place in the racks has a book but for as many, anywhere, as lie on the table.
+    const gaps = new Set();
+    while (gaps.size < ON_TABLE.length) gaps.add(Math.floor(Math.random() * this.cell.slots.length));
+    const filled = this.cell.realSlots.map((slot, i) => ({ slot, i })).filter(({ i }) => !gaps.has(i));
+    const tops = this.cell.pileSpots.map(() => this.cell.table.top);
+    this.inventory = new Map();  // slot index -> book id
     for (const book of this.books) {
-      const { pile, level, tilt, flat } = book.start;
-      const spot = this.cell.pileSpots[pile];
-      book.moveTo({ ...spot, z: this.levelHeight(level), turn: spot.turn + tilt, flat });
+      if (book.start) {
+        const { pile, tilt, flat } = book.start;
+        const spot = this.cell.pileSpots[pile];
+        book.moveTo({ ...spot, z: tops[pile] + book.thickness / 2, turn: spot.turn + tilt, flat });
+        tops[pile] += book.thickness;
+      } else {
+        const { slot, i } = filled.shift();
+        book.moveTo(slot);
+        this.inventory.set(i, book.id);
+      }
     }
   }
-
-  /** Height of the centre of a book that lies on the table (level 1) or on others. */
-  levelHeight(level) { return this.cell.table.top + (level - 0.5) * this.cell.book.thickness; }
 
   /** Whether another book lies on this one. */
   isCovered(book) {
@@ -173,20 +199,21 @@ class Simulation {
     const place = {
       x: THREE.MathUtils.clamp(x, table.x[0] + EDGE, table.x[1] - EDGE),
       y: THREE.MathUtils.clamp(y, table.y[0] + EDGE, table.y[1] - EDGE),
-      z: flat ? this.levelHeight(1) : table.top + height / 2, turn, flat,
+      z: table.top + (flat ? book.thickness : height) / 2, turn, flat,
     };
     const inTheWay = (at) => this.books.filter((other) => {
       const { position } = other.object;
       return other !== book && position.z > table.top && position.z < table.top + 0.3
-        && footprintsOverlap(this.cell.book, at, { x: position.x, y: position.y, turn: other.turn, flat: other.flat });
+        && footprintsOverlap(this.cell.book, { ...at, thickness: book.thickness },
+          { x: position.x, y: position.y, turn: other.turn, flat: other.flat, thickness: other.thickness });
     });
     const below = inTheWay(place);
     if (!below.length) return book.moveTo(place);
     const top = below.reduce((a, b) => (b.object.position.z > a.object.position.z ? b : a));
-    const level = Math.round((top.object.position.z - this.levelHeight(1)) / this.cell.book.thickness) + 2;
+    const z = top.object.position.z + top.thickness / 2;
     const near = Math.hypot(top.object.position.x - place.x, top.object.position.y - place.y) < 0.08;
-    if (!flat || below.some((other) => !other.flat) || !near || level > piles.max) return;
-    book.moveTo({ x: top.object.position.x, y: top.object.position.y, z: this.levelHeight(level), turn, flat });
+    if (!flat || below.some((other) => !other.flat) || !near || z + book.thickness > table.top + piles.height + 0.002) return;
+    book.moveTo({ x: top.object.position.x, y: top.object.position.y, z: z + book.thickness / 2, turn, flat });
   }
 
   // --- gripper --------------------------------------------------------------------
@@ -224,13 +251,13 @@ class Simulation {
 
   /** The book whose cover the suction cup sits on, if any. */
   bookAtCup() {
-    const { suction, book: { thickness } } = this.cell;
+    const { suction } = this.cell;
     const cup = this.robot.tcp.localToWorld(new THREE.Vector3(suction.x, 0, suction.z));
     const axis = new THREE.Vector3(0, 0, 1).transformDirection(this.robot.tcp.matrixWorld);
-    return this.books.find(({ object }) => {
+    return this.books.find(({ object, thickness }) => {
       const local = object.worldToLocal(cup.clone());
       const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(object.quaternion);
-      return Math.hypot(local.x, local.z) < 0.03 && Math.abs(Math.abs(local.y) - thickness / 2) < 0.006
+      return Math.hypot(local.x, local.z) < 0.03 && Math.abs(Math.abs(local.y) - thickness / 2) < CUP_GIVE
         && Math.abs(normal.dot(axis)) > 0.98;
     });
   }
@@ -257,9 +284,9 @@ class Simulation {
   /** Moves the fingers. Returns true once they have stopped. */
   moveFingers() {
     if (this.held) return true;
-    const { open, hold, shut } = this.cell.gripper;
+    const { open, hold, squeeze, shut } = this.cell.gripper;
     const book = this.gripperClosed ? this.bookInReach() : undefined;
-    const goal = this.gripperClosed ? (book ? hold : shut) : open;
+    const goal = this.gripperClosed ? (book ? hold + squeeze * (Math.max(...this.cell.book.thicknesses) - book.thickness) : shut) : open;
     const { grip } = this.robot;
     if (Math.abs(goal - grip) > 1e-6) {
       this.robot.setGrip(grip + THREE.MathUtils.clamp(goal - grip, -GRIP_SPEED * STEP, GRIP_SPEED * STEP));
@@ -322,7 +349,8 @@ class Simulation {
   isTouching() {
     const points = this.robot.corners();
     if (this.held) {
-      const { length, thickness, height } = this.cell.book;
+      const { length, height } = this.cell.book;
+      const { thickness } = this.held.book;
       const matrix = this.robot.tcp.matrixWorld.clone().multiply(this.held.pose);
       for (const x of [-1, 0, 1]) for (const y of [-1, 1]) for (const z of [-1, 0, 1]) {
         points.push(new THREE.Vector3(x * length / 2, y * thickness / 2, z * height / 2).applyMatrix4(matrix));
@@ -403,7 +431,7 @@ class Simulation {
     if (this.run) this.advanceRun(fingersStopped);
     this.moveLinks();
     this.world.step();
-    for (const book of this.books) book.sync();
+    for (const book of this.books) if (!book.body.isSleeping()) book.sync();
   }
 
   /** Advances by `seconds` of real time in fixed steps. */
@@ -427,10 +455,10 @@ function sampleTrajectory(points, time, key) {
 }
 
 /** Whether two books would overlap as seen from above, by the separating axis test. */
-function footprintsOverlap({ length, thickness, height }, a, b) {
+function footprintsOverlap({ length, height }, a, b) {
   const sides = ({ turn }) => [new THREE.Vector2(Math.cos(turn), Math.sin(turn)), new THREE.Vector2(-Math.sin(turn), Math.cos(turn))];
   const axes = [sides(a), sides(b)];
   const gap = new THREE.Vector2(b.x - a.x, b.y - a.y);
-  const reach = (axis, { flat }, [x, y]) => (length * Math.abs(axis.dot(x)) + (flat ? height : thickness) * Math.abs(axis.dot(y))) / 2;
+  const reach = (axis, { flat, thickness }, [x, y]) => (length * Math.abs(axis.dot(x)) + (flat ? height : thickness) * Math.abs(axis.dot(y))) / 2;
   return axes.flat().every((axis) => Math.abs(axis.dot(gap)) < reach(axis, a, axes[0]) + reach(axis, b, axes[1]));
 }

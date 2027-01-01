@@ -1,20 +1,21 @@
-"""Draws the labels on the books: an ArUco tag (4x4_50) in a white border. The results are committed.
+"""Writes the patterns of the ArUco tags (4x4_1000) for the page, which draws them. The result is committed.
 
     python tools/make_tags.py
+
+tags.json lists, by tag number, the 16 inner squares as a number, top left first. Set bits are white.
+Book n has tag n on its spine and top edge, 100 + n on the front cover and 200 + n on the back.
+From 301 on they are on the table and the racks.
 """
+import json
 from pathlib import Path
 
 import cv2
-import numpy as np
 
-ASSETS = Path(__file__).parent.parent / "static" / "assets"
-FACE, TAG = 0.0425, 0.034  # m. Those on covers, racks and the table are shown larger
-
-dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-side = 384  # a multiple of the tag's 6 modules
-border = round(side * (FACE / TAG - 1) / 2)
-# Spine and top edge, front cover, back cover; then the table and three racks, two each.
-for tag in [*(n + i for n in (0, 10, 20) for i in range(1, 6)), *range(31, 39)]:
-    face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(dictionary, tag, side), *[border] * 4,
-                              cv2.BORDER_CONSTANT, value=255)
-    cv2.imwrite(str(ASSETS / f"tag{tag}.png"), np.asarray(face))
+COUNT = 320
+dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_1000)
+patterns = []
+for tag in range(COUNT):
+    inner = cv2.aruco.generateImageMarker(dictionary, tag, 6)[1:5, 1:5]
+    patterns.append(int("".join("1" if v else "0" for v in inner.ravel()), 2))
+path = Path(__file__).parent.parent / "static" / "assets" / "tags.json"
+path.write_text(json.dumps(patterns) + "\n", newline="\n")

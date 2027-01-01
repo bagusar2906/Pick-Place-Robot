@@ -14,8 +14,20 @@ from pathlib import Path
 import numpy as np
 
 CELL = json.loads((Path(__file__).parent.parent / "static" / "assets" / "cell.json").read_text())
-LENGTH, THICKNESS, HEIGHT, GRIP = (CELL["book"][key] for key in ("length", "thickness", "height", "grip"))
+LENGTH, HEIGHT, GRIP = (CELL["book"][key] for key in ("length", "height", "grip"))
+THICKNESSES = CELL["book"]["thicknesses"]  # of books 1, 2, ... and then from the start again
+THICKNESS = max(THICKNESSES)
 TABLE, RACK = CELL["table"], CELL["rack"]
+
+
+def thickness_of(number):
+    """The thickness of book `number`."""
+    return THICKNESSES[(number - 1) % len(THICKNESSES)]
+
+
+def tag_size(thickness):
+    """The side of the tag on the spine and the top edge: as large as fits with its white border."""
+    return (thickness - 0.0025) * 0.8
 
 
 @dataclass(frozen=True)
@@ -25,6 +37,7 @@ class Place:
     yaw: float
     rack: str | None = None  # the name of the rack it is in
     flat: str | None = None  # "front" or "back", the cover that is up, if it lies flat
+    thickness: float = THICKNESS
 
     def pose(self):
         """The book's frame in the world, 4 x 4."""
@@ -71,18 +84,18 @@ class Box:
 def book_box(place):
     """The space a book takes up. Under one that lies flat there can only be more books, so that counts as well."""
     if place.flat:
-        half = np.array([LENGTH, HEIGHT, THICKNESS]) / 2
+        half = np.array([LENGTH, HEIGHT, place.thickness]) / 2
         return Box(place.position, place.yaw, (*-half[:2], TABLE["top"] - place.position[2]), half)
-    half = np.array([LENGTH, THICKNESS, HEIGHT]) / 2
+    half = np.array([LENGTH, place.thickness, HEIGHT]) / 2
     return Box(place.position, place.yaw, -half, half)
 
 
 def pile_below(place):
     """What a flat book lies on, as a list of boxes."""
-    if not place.flat or place.position[2] - THICKNESS / 2 < TABLE["top"] + 0.01:
+    if not place.flat or place.position[2] - place.thickness / 2 < TABLE["top"] + 0.01:
         return []
     half = np.array([LENGTH, HEIGHT]) / 2
-    return [Box(place.position, place.yaw, (*-half, TABLE["top"] - place.position[2]), (*half, -THICKNESS / 2))]
+    return [Box(place.position, place.yaw, (*-half, TABLE["top"] - place.position[2]), (*half, -place.thickness / 2))]
 
 
 TABLE_BOX = Box((0, 0, 0), 0, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))
@@ -99,14 +112,16 @@ class Rack:
         self.direction = np.array([math.cos(self.yaw), math.sin(self.yaw), 0])
         origin = self.origin = np.array([*position, 0.0])
         self.parking = (*(origin - self.direction * RACK["parking"])[:2].tolist(), self.yaw)
-        half, depth, post, top = RACK["width"] / 2, RACK["depth"], RACK["post"], RACK["shelves"][-1]
+        half, depth, side, top = RACK["width"] / 2, RACK["depth"], RACK["side"], RACK["shelves"][-1]
         boxes = [((0, -half, z - RACK["thickness"]), (depth, half, z)) for z in RACK["shelves"]]
-        boxes += [((x, y, 0), (x + post, y + post, top)) for x in (0, depth - post) for y in (-half, half - post)]
+        boxes += [((0, y, 0), (depth, y + side, top)) for y in (-half, half - side)]
+        boxes += [((depth - RACK["back"], -half, 0), (depth, half, top)),
+                  ((0.02, -half, 0), (0.04, half, RACK["shelves"][0]))]  # the back and the plinth
         # The plates with the tags, which stick out at the sides.
         mark = CELL["landmarks"]
-        low, high = (mark["height"] + side * mark["face"] / 2 for side in (-1, 1))
+        low, high = (mark["height"] + end * mark["face"] / 2 for end in (-1, 1))
         boxes += [((-0.004, y - mark["face"] / 2, low), (0, y + mark["face"] / 2, high)) for y in (-mark["rack"], mark["rack"])]
-        self.steel = Box(origin, self.yaw, *zip(*boxes))
+        self.boards = Box(origin, self.yaw, *zip(*boxes))
         # Everything the rack takes up, with books on its top shelf.
         self.block = Box(origin, self.yaw, (0, -half, 0), (depth, half, top + HEIGHT + 0.01))
 

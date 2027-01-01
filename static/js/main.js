@@ -9,12 +9,14 @@ const STAGE_NAMES = {
   drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
   insert: 'Put on the shelf', lower: 'Put on the table', stand: 'Stand it up', lay: 'Lay it down', retreat: 'Back off', home: 'Return',
 };
-const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [2, 3, 1, 4];  // the easiest to see come first
+const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [3, 4, 2, 5, 1, 6];  // the easiest to see come first
 const SPOT_GAP = 0.17;  // m between a free spot on the table and the next book
 const PILE_GAP = 0.22;  // the same for a new pile
-const NICE_PILE = 3;    // books in a pile before another one is started
+const NICE_PILE = 0.1;   // m, height of a pile before another one is started
+const PILE_LIFT = 0.002;
 const APPROACH = 0.6;    // m in front of a parking place, where the robot stops to look at the tags
 const PARKED = { shift: 0.03, turn: 0.045 };  // how well it has to park, in m and rad
+const FETCH = 5;         // books that one click brings to the table
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
@@ -32,7 +34,7 @@ async function main() {
   await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
   viewer.scene.add(
     robot.base, makeTable(cell.table), ...sim.books.map((book) => book.object),
-    ...cell.realSides.map((side) => standRack(makeRack(cell.rack), side)));
+    ...cell.realSides.map((side) => standRack(makeRack(cell), side)));
   const marked = [{ angle: 0, position: [cell.table.x[0], 0] }, ...cell.realSides];
   viewer.scene.add(...await Promise.all(marked.map(async (side, i) => standRack(await makeLandmarks(cell.landmarks, i), side))));
   const ghost = makeOutline(cell.base);  // where the robot thinks it is
@@ -43,7 +45,9 @@ async function main() {
   robot.tcp.add(makeSuctionCup(cell.suction));
   const cameras = await createCameras(
     viewer, robot.tcp, robot.base, { table: $('table-camera'), wrist: $('wrist-camera'), base: $('base-camera') });
-  const shelved = new Map();  // slot index -> id of the book the wrist camera last saw there
+  // The robot's list of what is in the racks: slot index -> book id. It starts with a complete one and keeps it up
+  // to date with what the camera on the gripper sees.
+  const shelved = new Map(sim.inventory);
   Object.assign(window, { sim, cameras, shelved });  // handy in the browser console
 
   let landmark = null;  // the table or rack by which the robot last found its place
@@ -51,7 +55,10 @@ async function main() {
   const busy = () => job !== null;
   const nameOf = (id) => sim.books.find((book) => book.id === id)?.name ?? `tag ${id}`;
   const describe = ({ rack, shelf, place }) => `${rack} rack, shelf ${shelf}, place ${place}`;
-  const slotWith = (id) => [...shelved].find(([, other]) => other === id)?.[0];
+  const slotWith = (id) => {
+    for (const [slot, other] of shelved) if (other === id) return slot;
+    return undefined;
+  };
 
   // --- moving books by hand ---------------------------------------------------------
 
@@ -70,7 +77,7 @@ async function main() {
       return input;
     });
     $('fields').append(label, ...inputs);
-    return { book, inputs };
+    return { book, inputs, fields: [label, ...inputs] };
   });
 
   const raycaster = new THREE.Raycaster();
@@ -138,6 +145,7 @@ async function main() {
   $('reset').addEventListener('click', () => {
     sim.reset();
     shelved.clear();
+    for (const [slot, id] of sim.inventory) shelved.set(slot, id);
     landmark = null;
     $('stages').replaceChildren();
     setStatus('Ready.');
@@ -193,10 +201,11 @@ async function main() {
     return !current.stopped && await sim.play(stages.slice(from, to)) === 'finished' && !current.stopped;
   }
 
-  const placeOf = ({ position, yaw, flat }) => ({ position, yaw, flat });
+  const thicknessOf = (id) => sim.books.find((book) => book.id === id).thickness;  // the robot knows every book's size
+  const placeOf = ({ position, yaw, flat, thickness }) => ({ position, yaw, flat, thickness });
   const othersThan = (id, seen) => [
     ...seen.filter((book) => book.id !== id && book.on_table).map(placeOf),
-    ...[...shelved].filter(([, other]) => other !== id).map(([slot]) => ({ slot })),
+    ...[...shelved].filter(([, other]) => other !== id).map(([slot, other]) => ({ slot, thickness: thicknessOf(other) })),
   ];
 
   async function playAll(stages, current) {
@@ -277,6 +286,8 @@ async function main() {
       .sort((a, b) => cost(a) - cost(b));
   }
 
+  const fullMessage = () => ($('rack').value ? `The ${$('rack').value} rack is full.` : 'The racks are full.');
+
   const distance = ({ x, y }, { position }) => Math.hypot(position[0] - x, position[1] - y);
 
   /** Free places for a standing book. With `roomy`, those furthest from everything come first. */
@@ -286,13 +297,18 @@ async function main() {
     return roomy ? free.sort((a, b) => room(b) - room(a)) : free;
   }
 
-  /** Where a book can lie: on low piles first, then where a new pile can start, then on higher piles. */
-  function lyingPlaces(seen) {
-    const tops = seen.filter((book) => book.flat && book.on_table && book.level < cell.piles.max).map((book) => ({
-      x: book.position[0], y: book.position[1], z: sim.levelHeight(book.level + 1), turn: book.yaw,
-      cost: book.level < NICE_PILE ? 0 : book.level }));
+  /** Where a book of this thickness can lie: on low piles first, then where a new pile can start, then on higher piles. */
+  function lyingPlaces(seen, thickness) {
+    const { top } = cell.table;
+    const tops = seen.filter((book) => book.flat && book.on_table)
+      .map((book) => ({ book, height: book.position[2] + book.thickness / 2 - top }))
+      .filter(({ height }) => height + thickness <= cell.piles.height)
+      // The height is measured to a few mm, so the book is let go a little above it.
+      .map(({ book, height }) => ({
+        x: book.position[0], y: book.position[1], z: top + height + PILE_LIFT + thickness / 2, turn: book.yaw,
+        cost: height < NICE_PILE ? 0 : 1 + height }));
     const starts = cell.pileSpots.filter((spot) => seen.every((book) => distance(spot, book) > PILE_GAP))
-      .map((spot) => ({ ...spot, z: sim.levelHeight(1), cost: 1 }));
+      .map((spot) => ({ ...spot, z: top + thickness / 2, cost: 1 }));
     return [...tops, ...starts].sort((a, b) => a.cost - b.cost);
   }
 
@@ -350,7 +366,7 @@ async function main() {
       const station = placeName(target.i);
       if (!await park(station, seen, current)) return null;
       const there = [target, ...targets.filter((at) => at !== target && placeName(at.i) === station)];
-      ({ target, stages } = await firstPossible(there, (at) => requestPlan({ hold, put: toPut(at), others })));
+      ({ target, stages } = await firstPossible(there, (at) => requestPlan({ hold, put: { ...toPut(at), thickness: thicknessOf(id) }, others })));
       if (current.stopped) return null;
       showStages(stages);
       setStatus(where(target));
@@ -375,6 +391,7 @@ async function main() {
    */
   async function move(id, toRack, current) {
     const name = nameOf(id);
+    if (toRack && !freeSlots().length) throw new Error(fullMessage());
     for (let moves = 0; moves < 3; moves++) {
       const seen = await survey(current);
       if (current.stopped) return null;
@@ -385,19 +402,19 @@ async function main() {
         if (!book.on_table) throw new Error(`${name} is neither standing nor lying flat on the table.`);
         if (!toRack && isDone(book)) return 'the table';
       }
-      const take = slot === undefined ? placeOf(book) : { slot };
+      const take = slot === undefined ? placeOf(book) : { slot, thickness: thicknessOf(id) };
       const others = seen.filter((d) => d.id !== id);
       let targets, toPut, where;
       if (slot === undefined && book.flat) {
-        [targets, toPut, where] = [standingPlaces(book.level > 1 ? seen : others, toRack), place, () => `Standing ${name} up.`];
+        [targets, toPut, where] = [standingPlaces(book.on_pile ? seen : others, toRack), place, () => `Standing ${name} up.`];
       } else if (toRack) {
         [targets, toPut, where] = [freeSlots(), ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
       } else if (slot === undefined) {
-        [targets, toPut, where] = [lyingPlaces(others), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
+        [targets, toPut, where] = [lyingPlaces(others, thicknessOf(id)), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
       } else {
         [targets, toPut, where] = [standingPlaces(others, isPiling()), place, () => `Taking ${name} to the table.`];
       }
-      if (!targets.length) throw new Error(`There is no free place ${toRack && !book?.flat ? 'in the rack' : 'on the table'}.`);
+      if (!targets.length) throw new Error(toRack && !book?.flat ? fullMessage() : 'There is no free place on the table.');
       const target = await carry(id, take, targets, toPut, where, others, current);
       if (!target) return null;
       if (target.i !== undefined) return describe(target);
@@ -423,19 +440,17 @@ async function main() {
     }
   }
 
-  /** Moves every book to the racks or the table. Books the arm cannot move are skipped and reported. */
-  const moveAll = (toRack) => run(async (current) => {
+  /** Takes every book on the table to the racks. Books the arm cannot move are skipped and reported. */
+  const fillRacks = () => run(async (current) => {
     let moved = 0;
     const skipped = new Map();
     while (!current.stopped) {
       const seen = await survey(current);
       if (current.stopped) return null;
-      const next = sim.books.find(({ id }) => !skipped.has(id)
-        && (toRack ? seen.some((d) => d.id === id && d.on_table)
-          : slotWith(id) !== undefined || seen.some((d) => d.id === id && d.on_table && !isDone(d))));
+      const next = sim.books.find(({ id }) => !skipped.has(id) && seen.some((d) => d.id === id && d.on_table));
       if (!next) break;
       try {
-        if (!await move(next.id, toRack, current)) continue;
+        if (!await move(next.id, true, current)) continue;
         moved += 1;
         skipped.clear();  // the book that moved may have been in the way
       } catch (e) {
@@ -444,17 +459,31 @@ async function main() {
       }
     }
     if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
-    const seen = cameras.table.detections;
-    const missing = sim.books.filter(({ id }) => slotWith(id) === undefined && !seen.some((d) => d.id === id));
-    const piled = seen.reduce((sum, d) => sum + (d.on_table && d.level ? d.level - 1 : 0), 0);  // hidden under others
-    if (toRack ? missing.length : missing.length > piled) throw new Error(`Moved ${moved}. The camera does not see ${missing.map((b) => b.name).join(' or ')}.`);
-    if (!moved) return `Every book is ${toRack ? 'in a rack' : 'on the table'} already.`;
-    return `Done. Moved ${moved} ${moved === 1 ? 'book' : 'books'} to ${toRack ? 'the racks' : 'the table'}.`;
+    const missing = sim.books.filter(({ id }) => slotWith(id) === undefined && !cameras.table.detections.some((d) => d.id === id));
+    if (missing.length) throw new Error(`Moved ${moved}. The camera does not see ${missing.map((b) => b.name).join(' or ')}.`);
+    const full = shelved.size === cell.slots.length ? ' The racks are full.' : '';
+    return moved ? `Done. Moved ${moved} ${moved === 1 ? 'book' : 'books'} to the racks.${full}` : `No book is on the table.${full}`;
+  });
+
+  /** Fetches a few books from anywhere in the racks. */
+  const fetchBooks = () => run(async (current) => {
+    const left = [...shelved.values()];
+    let moved = 0;
+    while (moved < FETCH && left.length) {
+      const [id] = left.splice(Math.floor(Math.random() * left.length), 1);
+      try {
+        if (!await move(id, false, current)) return null;
+        moved += 1;
+      } catch (e) {
+        throw new Error(`Moved ${moved}. ${nameOf(id)}: ${e.message}`);
+      }
+    }
+    return `Done. Moved ${moved} books to the table.`;
   });
 
   for (const { name } of cell.rack.sides) $('rack').append(new Option(`${name} rack`, name));
-  $('to-racks').addEventListener('click', () => moveAll(true));
-  $('to-table').addEventListener('click', () => moveAll(false));
+  $('to-racks').addEventListener('click', fillRacks);
+  $('to-table').addEventListener('click', fetchBooks);
   $('stop').addEventListener('click', () => {
     if (job) job.stopped = true;
     sim.stop();
@@ -494,7 +523,62 @@ async function main() {
       return `Done. ${book.name} is now ${where === 'the table' ? 'on' : 'in'} the ${where?.replace('the ', '')}.`;
     }));
     $('seen').append(row);
-    return { book, button, detail: row.querySelector('small') };
+    return { book, row, button, detail: row.querySelector('small') };
+  });
+
+  // --- camera pictures --------------------------------------------------------------
+
+  const views = Object.fromEntries(Object.keys(cameras).map((name) => [name, document.querySelector(`[data-camera="${name}"]`)]));
+  let topmost = 0;
+  const isShown = (name) => !$('cameras').hidden && !cameras[name].canvas.hidden;
+  const show = (button, element, shown) => {
+    element.hidden = !shown;
+    button.setAttribute('aria-expanded', shown);
+  };
+  for (const [name, button] of Object.entries(views)) {
+    const { canvas } = cameras[name];
+    const figure = canvas.parentElement;
+    const offset = { x: 0, y: 0 };
+    /** Moves the picture by this much, but not out of the 3D view. */
+    const shift = (dx, dy) => {
+      const box = figure.getBoundingClientRect(), room = $('view').getBoundingClientRect();
+      offset.x += Math.max(room.left - box.left, Math.min(dx, room.right - box.right));
+      offset.y += Math.max(room.top - box.top, Math.min(dy, room.bottom - box.bottom));
+      figure.style.translate = `${offset.x}px ${offset.y}px`;
+    };
+    let grip = null, dragged = false;
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      grip = { x: event.clientX, y: event.clientY };
+      dragged = false;
+      button.setPointerCapture(event.pointerId);
+      figure.style.zIndex = ++topmost;  // over the others
+    });
+    button.addEventListener('pointermove', (event) => {
+      if (!grip) return;
+      const dx = event.clientX - grip.x, dy = event.clientY - grip.y;
+      if (!dragged && Math.hypot(dx, dy) < 4) return;
+      dragged = true;
+      grip = { x: event.clientX, y: event.clientY };
+      shift(dx, dy);
+    });
+    for (const type of ['pointerup', 'pointercancel']) button.addEventListener(type, () => { grip = null; });
+    button.addEventListener('keydown', (event) => {
+      const way = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }[event.key];
+      if (!way) return;
+      event.preventDefault();
+      shift(...way);
+    });
+    button.addEventListener('click', () => {
+      if (!dragged) show(button, canvas, canvas.hidden);
+      dragged = false;
+      shift(0, 0);
+    });
+    window.addEventListener('resize', () => shift(0, 0));
+  }
+  $('toggle-cameras').addEventListener('click', () => {
+    show($('toggle-cameras'), $('cameras'), $('cameras').hidden);
+    $('toggle-cameras').textContent = $('cameras').hidden ? 'Show cameras' : 'Hide cameras';
   });
 
   // --- every frame ----------------------------------------------------------------
@@ -512,8 +596,11 @@ async function main() {
     const { shift, turn } = sim.error(landmark ?? 'table');
     $('where').textContent = `It thinks it is at x ${(x * 100).toFixed(1)}, y ${(y * 100).toFixed(1)} cm, turned ${Math.round(heading * DEGREES) + 0}°. `
       + `Really that is off by ${(shift * 1000).toFixed(1)} mm and ${Math.abs(turn * DEGREES).toFixed(1)}°, measured from the ${landmark && landmark !== 'table' ? `${landmark} rack` : 'table'}.`;
-    for (const { book, button, detail } of bookRows) {
-      const slot = slotWith(book.id);
+    const where = new Map([...shelved].map(([slot, id]) => [id, slot]));
+    $('count').textContent = `${shelved.size} of ${cell.slots.length} places in the racks are filled.`;
+    for (const { book, row, button, detail } of bookRows) {
+      const slot = where.get(book.id);
+      row.style.order = slot === undefined ? 0 : 1;  // those on the table first
       const found = cameras.table.detections.find((d) => d.id === book.id);
       button.disabled = locked || (slot === undefined && (!found || !found.on_table));
       const action = slot === undefined ? 'To rack' : 'To table';
@@ -527,12 +614,15 @@ async function main() {
       else if (found && !found.on_table) text = 'seen, but not standing or on top of a pile';
       else if (found) {
         const error = Math.hypot(found.position[0] - book.object.position.x, found.position[1] - book.object.position.y) * 1000;
-        text = (found.flat ? `lying, level ${found.level}, ` : 'standing, ') + `x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
+        text = (found.flat ? found.on_pile ? 'on a pile, ' : 'lying, ' : 'standing, ') + `x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
           + (book.atRest ? `, off by ${error.toFixed(1)} mm` : '');
       }
       if (detail.textContent !== text) detail.textContent = text;
     }
-    for (const { book, inputs } of rows) {
+    for (const { book, inputs, fields } of rows) {
+      const hidden = where.has(book.id);
+      for (const field of fields) field.hidden = hidden;
+      if (hidden) continue;
       const values = [book.object.position.x * 100, book.object.position.y * 100, book.turn * DEGREES];
       inputs.forEach((field, i) => {
         field.disabled = locked || sim.isHeld(book) || sim.isCovered(book);
@@ -548,11 +638,15 @@ async function main() {
   }
 
   setStatus('Ready.');
+  let sinceRefresh = 1;
   viewer.start((seconds) => {
     sim.update(seconds);
     cameras.table.update(seconds);
-    cameras.wrist.update(seconds);
-    cameras.base.update(seconds);
+    // The picture from above keeps the list of books up to date. The others are only to look at.
+    for (const name of ['wrist', 'base']) if (isShown(name)) cameras[name].update(seconds);
+    sinceRefresh += seconds;
+    if (sinceRefresh < 0.1) return;
+    sinceRefresh = 0;
     refreshPanel();
   });
 }

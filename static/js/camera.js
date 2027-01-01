@@ -108,8 +108,8 @@ class TagCamera {
     const context = this.canvas.getContext('2d');
     const scale = this.canvas.width / this.width;
     context.drawImage(this.picture, 0, 0, this.canvas.width, this.canvas.height);
-    context.lineWidth = 3;
-    context.font = '600 20px "Segoe UI", system-ui, sans-serif';
+    context.lineWidth = 5;
+    context.font = '600 36px "Segoe UI", system-ui, sans-serif';
     const outline = (corners, color) => {
       context.strokeStyle = color;
       context.beginPath();
@@ -119,11 +119,11 @@ class TagCamera {
     };
     for (const { name, corners, on_table: onTable } of this.detections) {
       outline(corners, onTable === false ? '#ffb020' : '#00e07a');
-      const x = Math.max(...corners.map((c) => c[0])) * scale + 8;
-      const y = corners.reduce((sum, c) => sum + c[1], 0) / 4 * scale + 7;
+      const y = corners.reduce((sum, c) => sum + c[1], 0) / 4 * scale + 12;
       const width = context.measureText(name).width + 12;
+      const x = Math.min(Math.max(...corners.map((c) => c[0])) * scale + 8, this.canvas.width - width);
       context.fillStyle = 'rgba(15, 20, 32, .8)';
-      context.fillRect(x, y - 19, width, 25);
+      context.fillRect(x, y - 33, width, 43);
       context.fillStyle = '#fff';
       context.fillText(name, x + 6, y);
     }

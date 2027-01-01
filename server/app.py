@@ -9,14 +9,15 @@ import json
 import logging
 import math
 import random
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
-from .cell import SLOTS, SPOTS, Place
+from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, Place
 from .kinematics import ROBOT_FILE, Robot
-from .planner import FINGERS, Planner, PlanningError
+from .planner import Planner, PlanningError
 from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
@@ -57,19 +58,24 @@ async def read_json(request):
 # --- pick and place -------------------------------------------------------------------
 
 def read_place(value, name):
-    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw", "flat"} (on the table)."""
+    """A Place from {"slot": n} (in a rack), {"spot": n} or {"position", "yaw", "flat"} (on the table).
+
+    All may have the "thickness" of the book, else it counts as one of the thickest."""
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be an object")
+    thickness, = numbers([value.get("thickness", THICKNESS)], 1, "thickness")
+    if not min(THICKNESSES) <= thickness <= THICKNESS:
+        raise ValueError(f"thickness must be from {min(THICKNESSES)} to {THICKNESS}")
     for key, places in (("slot", SLOTS), ("spot", SPOTS)):
         if key in value:
             if type(value[key]) is not int or not 0 <= value[key] < len(places):
                 raise ValueError(f"{key} must be a whole number from 0 to {len(places) - 1}")
-            return places[value[key]]
+            return replace(places[value[key]], thickness=thickness)
     yaw, = numbers([value.get("yaw", 0)], 1, "yaw")
     flat = value.get("flat")
     if flat not in ((None, "front", "back", "any") if name == "put" else (None, "front", "back")):
         raise ValueError('flat must be "front", "back" or null, and may be "any" in put')
-    return Place(tuple(numbers(value.get("position"), 3, f"{name} position")), yaw, flat=flat)
+    return Place(tuple(numbers(value.get("position"), 3, f"{name} position")), yaw, flat=flat, thickness=thickness)
 
 
 async def plan(request):
@@ -80,15 +86,15 @@ async def plan(request):
         joints = numbers(body.get("joints"), 6, "joints")
         base = numbers(body.get("base", [0, 0, 0]), 3, "base")
         hold = body.get("hold")
-        if hold is not None and (type(hold) is not int or hold not in range(len(FINGERS))):
+        if hold is not None and (type(hold) is not int or hold not in (0, 1)):
             raise ValueError("hold must be what an earlier plan returned")
         goal = numbers(body["drive"], 3, "drive") if "drive" in body else None
         moving = goal is None and ("take" in body or "put" in body or hold is not None)
         put = read_place(body.get("put"), "put") if moving else None
         take = read_place(body.get("take"), "take") if moving and hold is None else None
         others = body.get("others", [])
-        if not isinstance(others, list) or len(others) > 60:
-            raise ValueError("others must be a list of at most 60 places")
+        if not isinstance(others, list) or len(others) > 2 * len(SLOTS):
+            raise ValueError(f"others must be a list of at most {2 * len(SLOTS)} places")
         others = [read_place(other, "each of the others") for other in others]
     except ValueError as e:
         return error(400, str(e))

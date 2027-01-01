@@ -1,9 +1,7 @@
 # Pick-Place-Robot
 
-A UR5e robot arm on a wheeled base carries books between a table and three storage racks around a room, in an HTML page with a Python server.
-It finds the books, and its own place in the room, by ArUco tags with simulated cameras. It started as a port of the
-pick-and-place tutorial from [Unity Robotics Hub](https://github.com/Unity-Technologies/Unity-Robotics-Hub),
-and needs neither Unity nor ROS.
+A UR5e robot arm on a wheeled base carries books between a table and three wooden bookcases around a room, in an HTML page with a Python server.
+It finds the books, and its own place in the room, by ArUco tags with simulated cameras.
 
 ## Run it
 
@@ -25,17 +23,20 @@ Tests: `pip install -r requirements-dev.txt`, then `python -m pytest`.
 The robot drives on two wheels, so it turns on the spot and goes straight. It has a parking place at the table and one in front
 of each rack. It folds the arm before it drives, and the arm only works while the robot is parked.
 
-Each rack has five shelves with room for four books each, 60 places in all. Books stand in the racks with the spine out. On the table they stand, or lie in piles of up to five.
+Each bookcase (rack) has five shelves with room for six books each, 90 places in all. At the start 85 are filled and the other
+five books lie on the table. Books are 30 to 45 mm thick. They stand in the racks with the spine out. The gaps between them
+are for the gripper's fingers. On the table books stand, or lie in piles of up to 22 cm.
 
 The gripper (Robotiq 2F-85) holds a standing book by its covers, from the spine side. A book in a pile is too wide for it,
 so there is a suction cup on its side. That takes the top book by its cover and stands it up on the table,
 and then the fingers take it to the rack. On the way back it goes in reverse.
 
-- **All to racks** and **All to table** move every book. The button beside a book moves just that one.
+- **Fill the racks** puts away every book on the table. **Bring 5 books** fetches some from anywhere in the racks. The button beside a book moves just that one.
 - The **Drive to** buttons send the robot to a parking place. **Go home** brings it back to the table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
 - Books go to the emptiest rack unless you choose one.
 - Books go back to the table in piles, or standing if you choose so.
+- The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
 - Drag a book to move it on the table, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
 
@@ -61,18 +62,18 @@ after a drive, and about 1 mm once it has parked and looked.
 
 ## How the cameras work
 
-Every book has a tag (4x4_50) on its top edge and the same one on its spine. Its covers have tags of their own.
+Every book has a tag (ArUco 4x4_1000) on its top edge and the same one on its spine. Its covers have tags of their own.
 
 1. The camera **above the table** sends its picture to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV.
    The camera's position and lens are known (`static/assets/camera.json`) and so is a book's height, so each tag's
    pixels give the book's position and direction. The page shows how far off that is.
-   In a pile it sees only the top book. How large the tag looks tells how high the pile is.
+   In a pile it sees only the top book. How large the tag looks tells how high the pile is, to about 2 mm.
 2. The camera **on the gripper** reads the spine before the fingers grip a book, so it never takes the wrong one,
    and again after it has put the book down.
 3. The camera **on the base** sees the tags of the racks and the table, see above.
-4. The page keeps a list of what the robot put where. The camera above the table cannot see into the racks.
+4. The page keeps a list of which book is where in the racks. It starts with a complete one. The camera above the table cannot see into the racks.
 
-The planner gets these positions, never the simulator's own. `tools/make_tags.py` draws the tags.
+The planner gets these positions, never the simulator's own. `tools/make_tags.py` writes the patterns of the tags.
 
 ## How it is built
 
@@ -86,7 +87,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
 | Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
 | Cameras and controls | `static/js/camera.js`, `main.js` |
-| Messaging demo of the original tutorials | `/messaging`, `static/js/messaging.js` |
+| Messaging demo | `/messaging`, `static/js/messaging.js` |
 | Conversion of the robot model | `tools/build_robot.py` |
 
 Units are metres and radians. The origin is on the floor where the robot parks at the table. x points from there to the table, y to the left, z up.
@@ -103,18 +104,19 @@ Good to know:
 
 `POST /api/plan` with `{"joints": [6 angles], "base": [x, y, heading], "take": place, "put": place, "others": [place, ...]}`
 returns `{"stages": [{"name", "points": [{"t", "q"}], "gripper": "close" | "open" | "suck" | "release" | null}], "flat"}`.
-A place is `{"slot": 0-59}` in a rack, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
+A place is `{"slot": 0-89}` in a rack, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
 a book's centre, the direction from its spine to its opening edge, and for a book that lies which cover is up, `"front"` or `"back"`.
 For `put` that may be `"any"`; the answer's `flat` tells which it became. One move cannot take a lying book into a rack. `others` are the books to stay clear of.
+A place may have the `"thickness"` of its book in metres, 0.03 to 0.045. Without it the book counts as 0.045 thick.
 Without `base` the robot is at the table.
 The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
-`{"joints", "base", "hold", "put", "others"}` to put the book down.
+`{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
 `{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm. It answers 400 for malformed input and 422 when there is no motion,
 with an `error` text and a `target` (`"take"`, `"put"` or null) that says which place is the trouble.
 
 `POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
-`{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "level", "on_table"}]}`.
+`{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table"}]}`.
 `view=wrist` takes 640 x 480 and returns only `id`, `name` and `corners`.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
 the rack or table it was measured from, `tags` how many of its two tags were seen, and `error` the mismatch in pixels.

@@ -4,13 +4,16 @@
     "length": 0.5, "width": 0.42, "top": 0.15, "wheel": 0.07, "folded_radius": 0.57,
     "speed": 0.8, "acceleration": 0.8, "turn_speed": 1.5, "turn_acceleration": 2.5
   },
-  "landmarks": { "first_tag": 31, "tag": 0.1, "face": 0.125, "height": 0.5, "rack": 0.385, "table": 0.3 },
-  "gripper": { "open": 0.1445, "hold": 0.4031, "shut": 0.8 },
+  "landmarks": { "first_tag": 301, "tag": 0.1, "face": 0.125, "height": 0.5, "rack": 0.385, "table": 0.3 },
+  "gripper": { "open": 0.1445, "hold": 0.4031, "squeeze": 8.9, "shut": 0.8 },
   "suction": { "x": -0.08, "z": -0.085, "radius": 0.018 },
-  "book": { "length": 0.15, "thickness": 0.045, "height": 0.21, "grip": 0.03, "cover_tag": 0.065 },
+  "book": {
+    "thicknesses": [0.045, 0.034, 0.04, 0.03, 0.037, 0.043, 0.032],
+    "length": 0.15, "height": 0.21, "grip": 0.03, "cover_tag": 0.065
+  },
   "table": { "x": [0.5, 1.05], "y": [-0.5, 0.5], "top": 0.6, "thickness": 0.03 },
   "spots": { "radius": 0.76, "angles": [-32, -16, 0, 16, 32] },
-  "piles": { "radius": 0.72, "angles": [-29, 29], "max": 5 },
+  "piles": { "radius": 0.72, "angles": [-29, 29], "height": 0.225 },
   "rack": {
     "sides": [
       { "name": "left", "angle": 90, "position": [-0.6, 2.3] },
@@ -22,8 +25,9 @@
     "depth": 0.24,
     "shelves": [0.1, 0.4, 0.7, 1.0, 1.3],
     "thickness": 0.03,
-    "post": 0.03,
-    "columns": [-0.225, -0.075, 0.075, 0.225],
+    "side": 0.022,
+    "back": 0.008,
+    "columns": [-0.225, -0.135, -0.045, 0.045, 0.135, 0.225],
     "inset": 0.01
   }
 }

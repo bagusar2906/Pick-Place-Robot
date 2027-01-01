@@ -1,12 +1,13 @@
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, Place, book_box
+from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, Place, book_box, thickness_of
 from server.drive import BASE, OBSTACLES, drive, find_way
 from server.kinematics import Robot, level_pose
-from server.planner import CUPS, FINGERS, HOME, Planner, PlanningError
+from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
 
 MIDDLE = (0.76, 0, TABLE["top"] + HEIGHT / 2)
 
@@ -31,18 +32,18 @@ def test_out_of_reach_has_no_solution():
 
 
 def test_places():
-    assert len(SLOTS) == 60 and len(SPOTS) == 5
+    assert len(SLOTS) == 90 and len(SPOTS) == 5
     for rack in RACKS:
         for slot in rack.slots:
-            assert not rack.steel.hit_by(np.transpose([slot.position]))
+            assert not rack.boards.hit_by(np.transpose([slot.position]))
             assert rack.block.hit_by(np.transpose([slot.position]))
         # The rack is straight ahead of its parking place, and out of reach from the table.
-        slot = rack.slots[1].seen_from(rack.parking)
+        slot = rack.slots[2].seen_from(rack.parking)
         assert slot.position[0] > 0.68 and abs(slot.position[1]) < 0.1 and slot.yaw == pytest.approx(0)
         assert math.hypot(*rack.slots[0].position[:2]) > 1.5
 
 
-def check(planner, stages, others=(), take=None, put=None, book=FINGERS[0].book, holding=False):
+def check(planner, stages, others=(), take=None, put=None, book=finger_holds()[0].book, holding=False):
     """Stages join up, keep within the joints' limits, and hit nothing, also not the moved book before and after."""
     robot = planner.robot
     joints = None
@@ -75,19 +76,21 @@ def carry_over(planner, take, put, others=(), off=(0, 0, 0)):
     here = Planner(planner.robot, others, first)
     picking, _, hold = here.move_book(HOME, take, put)
     assert [(s["name"], s["gripper"]) for s in picking] == [("approach", None), ("reach", "close"), ("lift", None), ("fold", None)]
-    check(here, picking, others, take, put, FINGERS[hold].book)
+    check(here, picking, others, take, put, finger_holds(take.thickness)[hold].book)
     there = Planner(planner.robot, others, tuple(np.add(last, off)))
     placing = there.place_book(HOME, hold, put)
     assert [s["name"] for s in placing] == ["carry", "insert" if put.rack else "lower", "retreat", "home"]
     assert [s["gripper"] for s in placing] == [None, "open", None, None]
-    check(there, placing, others, take, put, FINGERS[hold].book, holding=True)
+    check(there, placing, others, take, put, finger_holds(take.thickness)[hold].book, holding=True)
     return here, picking, there, placing
 
 
 @pytest.mark.parametrize("index", range(len(SLOTS)))
 def test_every_slot_both_ways(planner, index):
-    slot, spot = SLOTS[index], SPOTS[index % 5]
-    others = [other for other in SPOTS if other is not spot]
+    spot = index % 5
+    # Every other place is taken, by books of all sizes.
+    others = [replace(place, thickness=thickness_of(i + 1)) for i, place in enumerate([*SPOTS, *SLOTS]) if i not in (spot, 5 + index)]
+    slot, spot = (replace(place, thickness=thickness_of(index + 1)) for place in (SLOTS[index], SPOTS[spot]))
     off = np.random.default_rng(index).uniform(-1, 1, 3) * (0.03, 0.03, 0.045)
     carry_over(planner, spot, slot, others, off)
     carry_over(planner, slot, spot, others, off)
@@ -192,8 +195,18 @@ def test_piles_both_ways(planner, level, flat, angle):
         assert [s["name"] for s in stages][4] == name
         assert np.allclose(held_pose(planner, stages, take), put.pose() + [[0] * 4, [0] * 4, [0, 0, 0, 0.001], [0] * 4], atol=1e-4)
         suck = planner.robot.tcp(next(s for s in stages if s["gripper"] == "suck")["points"][-1]["q"])
-        hold = min(CUPS[flat], key=lambda h: np.abs(take.pose() @ h.tool - suck).max())
+        hold = min(cup_holds(flat, take.thickness), key=lambda h: np.abs(take.pose() @ h.tool - suck).max())
         check(planner, stages, other, take, put, hold.book)
+
+
+@pytest.mark.parametrize("flat", ["front", "back"])
+def test_piles_of_thin_books(planner, flat):
+    lying = replace(piled(1, flat), position=(0.63, -0.35, TABLE["top"] + 0.077 + 0.015), thickness=0.03)
+    standing = replace(SPOTS[2], thickness=0.03)
+    for take, put in ((lying, standing), (standing, replace(lying, thickness=THICKNESS))):  # put has the size of the book
+        stages, target, _ = planner.move_book(HOME, take, put)
+        assert target.thickness == 0.03
+        assert np.allclose(held_pose(planner, stages, take)[:3, 3], np.add(put.position, (0, 0, 0.001)), atol=1e-4)
 
 
 def test_lays_either_cover_up(planner):
@@ -230,7 +243,7 @@ def test_drives_between_all_parking_places(planner):
             check_drive(points, a, b)
             for point in points[::5]:
                 there = planner.at(point["base"])
-                assert all(there.is_free(HOME, book) for book in (None, *(hold.book for hold in FINGERS)))
+                assert all(there.is_free(HOME, book) for book in (None, *(hold.book for hold in finger_holds())))
 
 
 def test_backs_out_instead_of_turning_around():
@@ -256,7 +269,7 @@ def test_the_folded_arm_stays_within_its_radius(planner):
     frames = robot.link_frames(HOME)
     tool = frames[-1] @ robot.tool
     points = [f[:3, :3] @ p + f[:3, 3:] for f, p in zip(frames, robot.surfaces)]
-    points += [tool[:3, :3] @ hold.book + tool[:3, 3:] for hold in FINGERS]
+    points += [tool[:3, :3] @ hold.book + tool[:3, 3:] for hold in finger_holds()]
     assert max(np.hypot(p[0], p[1]).max() for p in points) <= BASE["folded_radius"] + 0.005
 
 
@@ -276,4 +289,4 @@ def test_takes_books_only_where_it_is_parked(planner):
 
 
 def test_carries_a_book_from_one_rack_to_another(planner):
-    carry_over(planner, SLOTS[30], SLOTS[50])
+    carry_over(planner, SLOTS[45], SLOTS[75])

@@ -14,13 +14,14 @@
 body { margin: 0; height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 320px; color: var(--ink); background: var(--panel); }
 #view { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--floor); }
 #view canvas { position: absolute; inset: 0; display: block; touch-action: none; }
-#cameras { position: absolute; z-index: 1; left: 12px; top: 12px; width: min(300px, 38%); pointer-events: none; }
-#cameras figure { margin: 0 0 8px; border-radius: 6px; overflow: hidden; background: #0f1420; }
-#cameras .small { float: left; width: calc(50% - 4px); }
-#cameras .small + .small { margin-left: 8px; }
-#cameras canvas { position: static; width: 100%; height: auto; aspect-ratio: 4 / 3; }
-#cameras figcaption { padding: 4px 10px; color: #e6e9f2; font-size: 12px; }
-#seen { list-style: none; margin: 0 0 12px; padding: 0; }
+#toggle-cameras { position: absolute; z-index: 1; left: 12px; top: 12px; padding: 4px 10px; font-size: 12px; }
+#cameras { position: absolute; z-index: 1; left: 12px; right: 12px; top: 48px; display: flex; align-items: flex-start; gap: 8px; pointer-events: none; }
+#cameras figure { flex: 0 1 170px; min-width: 0; margin: 0; border-radius: 6px; overflow: hidden; background: #0f1420; }
+#cameras canvas { position: static; width: 100%; height: auto; }
+#cameras button { cursor: move; touch-action: none; display: flex; justify-content: space-between; gap: 6px; width: 100%; padding: 4px 10px; border: 0; border-radius: 0; background: none; color: #e6e9f2; font-size: 12px; font-weight: 400; text-align: left; pointer-events: auto; }
+#cameras button::after { content: "−"; }
+#cameras button[aria-expanded="false"]::after { content: "+"; }
+#seen { list-style: none; margin: 0 0 12px; padding: 0 8px 0 0; display: flex; flex-direction: column; max-height: 330px; overflow-y: auto; }
 #seen li { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
 #seen strong { display: block; }
 #seen small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
