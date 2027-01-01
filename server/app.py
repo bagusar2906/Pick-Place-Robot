@@ -16,6 +16,7 @@ from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .kinematics import ROBOT_FILE
 from .planner import Planner, PlanningError
+from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
 POSE_TIMEOUT = 2.0
@@ -25,6 +26,7 @@ log = logging.getLogger("server")
 for extension, mime in {".js": "text/javascript", ".mjs": "text/javascript", ".glb": "model/gltf-binary"}.items():
     CONTENT_TYPES.add_type(mime, extension)
 
+VISION = web.AppKey("vision", Vision)
 PLANNER = web.AppKey("planner", Planner)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
@@ -60,16 +62,32 @@ async def plan(request):
         pick = numbers(body.get("pick"), 3, "pick")
         place = numbers(body.get("place"), 3, "place")
         pick_yaw, place_yaw = numbers([body.get("pick_yaw", 0), body.get("place_yaw", 0)], 2, "yaws")
+        obstacles = body.get("obstacles", [])
+        if not isinstance(obstacles, list) or len(obstacles) > 20:
+            raise ValueError("obstacles must be a list of at most 20 positions")
+        obstacles = [numbers(o, 2, "each obstacle") for o in obstacles]
     except ValueError as e:
         return error(400, str(e))
     try:
         stages = await asyncio.to_thread(
-            request.app[PLANNER].pick_and_place, joints, pick, pick_yaw, place, place_yaw, body.get("gentle") is True)
+            request.app[PLANNER].pick_and_place, joints, pick, pick_yaw, place, place_yaw,
+            body.get("gentle") is True, obstacles, body.get("return_home") is True)
     except PlanningError as e:
         log.info("No plan: %s", e)
         return error(422, str(e))
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
     return web.json_response({"stages": stages})
+
+
+async def detect(request):
+    """Finds the tagged cubes in an overhead camera image, sent as the request body."""
+    if request.content_type not in ("image/jpeg", "image/png"):
+        return error(400, "send a JPEG or PNG image")
+    try:
+        detections = await asyncio.to_thread(request.app[VISION].detect, await request.read())
+    except ValueError as e:
+        return error(400, str(e))
+    return web.json_response({"detections": detections})
 
 
 # --- messaging demo -------------------------------------------------------------------
@@ -168,14 +186,16 @@ async def no_stale_files(request, handler):
 
 
 def create_app():
-    app = web.Application(middlewares=[no_stale_files])
+    app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[PLANNER] = Planner()
+    app[VISION] = Vision()
     app[SOCKETS] = {}
     app[IDS] = itertools.count(1)
     app.add_routes([
         web.get("/", page("index.html")),
         web.get("/messaging", page("messaging.html")),
         web.post("/api/plan", plan),
+        web.post("/api/detect", detect),
         web.post("/api/color", color),
         web.get("/api/objects/{name}/pose", object_pose),
         web.get("/ws", messages),

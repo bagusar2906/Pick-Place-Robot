@@ -13,9 +13,10 @@ TABLE_TOP = 0.63
 APPROACH = 0.05         # how far above the cube or the placement the gripper hovers (m)
 RETREAT = 0.05
 CUBE_HALF = 0.0138
+CUBE_RADIUS = CUBE_HALF * math.sqrt(2)  # upright cylinder around a cube, whichever way it is turned
 CLEARANCE = 0.002       # smallest allowed gap to the table (m)
-BASE_RADIUS = 0.10      # keep-out cylinder around the robot's own base
-BASE_TOP = TABLE_TOP + 0.16
+BASE_RADIUS = 0.10      # keep-out cylinder around the base and the shoulder
+BASE_TOP = TABLE_TOP + 0.23
 SAMPLE_PERIOD = 0.05    # time between trajectory points (s)
 
 
@@ -24,8 +25,9 @@ class PlanningError(Exception):
 
 
 class Planner:
-    def __init__(self, robot=None):
+    def __init__(self, robot=None, obstacles=()):
         self.robot = robot or Robot()
+        self.obstacles = [(float(x), float(y)) for x, y in obstacles]  # cubes standing on the table
 
     # --- validity -----------------------------------------------------------------
 
@@ -39,10 +41,17 @@ class Planner:
                 return False
             if i >= 3 and np.any((points[2] < BASE_TOP) & (np.hypot(points[0], points[1]) < BASE_RADIUS)):
                 return False
+            low = points[:2, points[2] < TABLE_TOP + 2 * CUBE_HALF + CLEARANCE]
+            for x, y in self.obstacles if low.size else ():
+                if np.hypot(low[0] - x, low[1] - y).min() < CUBE_RADIUS + CLEARANCE:
+                    return False
         if carrying:
             tcp = self.robot.tcp(q)
             drop = CUBE_HALF * np.abs(tcp[2, :3]).sum()
             if tcp[2, 3] - drop < TABLE_TOP + CLEARANCE:
+                return False
+            if tcp[2, 3] - drop < TABLE_TOP + 2 * CUBE_HALF + CLEARANCE and any(
+                    math.hypot(tcp[0, 3] - x, tcp[1, 3] - y) < 2 * CUBE_RADIUS for x, y in self.obstacles):
                 return False
         return True
 
@@ -202,17 +211,24 @@ class Planner:
                 continue
         if reachable:
             raise PlanningError(f"The arm can reach the {what}, but found no collision-free way there.")
+        if self.obstacles and next(Planner(self.robot)._approaches(start, position, yaw, height), None):
+            raise PlanningError(f"Another cube is too close to the {what} for the gripper to fit.")
         if abs(math.atan2(position[1], position[0])) > self.robot.upper[0]:
             raise PlanningError(f"The {what} is directly behind the robot, where its base cannot turn to.")
         raise PlanningError(f"The {what} is out of the arm's reach.")
 
-    def pick_and_place(self, joints, pick, pick_yaw, place, place_yaw, gentle=False):
+    def pick_and_place(self, joints, pick, pick_yaw, place, place_yaw, gentle=False,
+                       obstacles=(), return_home=False):
+        """Plans every stage. `obstacles` are the (x, y) positions of the other cubes."""
+        if obstacles:
+            return Planner(self.robot, obstacles).pick_and_place(
+                joints, pick, pick_yaw, place, place_yaw, gentle, return_home=return_home)
         start = np.asarray(joints, float)
         if not self.robot.within_limits(start, 1e-3):
             raise PlanningError("The arm's starting joint angles are outside its limits.")
         start = np.clip(start, self.robot.lower, self.robot.upper)
         if not self.is_free(start):
-            raise PlanningError("The arm is touching the table or its own base. Move it clear first.")
+            raise PlanningError("The arm is touching the table, a cube or its own base. Move it clear first.")
 
         to_cube, down = self._reach(start, pick, pick_yaw, APPROACH, False, "cube")
         # Hovering high enough that the cube clears the table on the way.
@@ -226,5 +242,9 @@ class Planner:
         ]
         if gentle:
             stages += [("lower", lower, "open"), ("retreat", lower[::-1], None)]
+        if return_home:
+            # The cube just placed is in the way now, too.
+            after = Planner(self.robot, [*self.obstacles, place[:2]])
+            stages.append(("home", after.joint_path(stages[-1][1][-1], np.zeros(6)), None))
         return [{"name": name, "points": self.time_path(path), "gripper": gripper}
                 for name, path, gripper in stages]

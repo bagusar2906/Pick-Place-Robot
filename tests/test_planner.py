@@ -97,3 +97,24 @@ def test_start_inside_the_table(planner):
     assert lowest < TABLE_TOP
     with pytest.raises(PlanningError, match="touching"):
         planner.pick_and_place(folded, CUBE, 0, PLACE, 0)
+
+
+def test_avoids_the_other_cubes(planner):
+    others = [(-0.157 + 0.05, -0.216), (-0.187, 0.216 - 0.07)]
+    stages = planner.pick_and_place(HOME, CUBE, 0, PLACE, 0, True, others, return_home=True)
+    assert stages[-1]["name"] == "home" and np.allclose(stages[-1]["points"][-1]["q"], HOME)
+    aware = Planner(planner.robot, others)
+    for stage in stages:
+        carrying = stage["name"] in ("pick_up", "place")
+        assert all(aware.is_free(np.array(p["q"]), carrying and p["t"] > 0.5) for p in stage["points"])
+
+
+def test_crowded_cube(planner):
+    ring = [(CUBE[0] + 0.03 * np.cos(a), CUBE[1] + 0.03 * np.sin(a)) for a in np.arange(0, 6.2, np.pi / 4)]
+    with pytest.raises(PlanningError, match="too close to the cube"):
+        planner.pick_and_place(HOME, CUBE, 0, PLACE, 0, obstacles=ring)
+
+
+def test_occupied_placement(planner):
+    with pytest.raises(PlanningError, match="too close to the placement"):
+        planner.pick_and_place(HOME, CUBE, 0, PLACE, 0, obstacles=[PLACE[:2]])

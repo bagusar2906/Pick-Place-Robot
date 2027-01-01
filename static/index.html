@@ -16,25 +16,25 @@
   <script type="module" src="/static/js/main.js"></script>
 </head>
 <body>
-  <main id="view" aria-label="3D view of the robot, the cube and the placement area"></main>
+  <main id="view" aria-label="3D view of the robot, the cubes and the tray">
+    <figure id="camera">
+      <canvas role="img" aria-label="Overhead camera picture with the detected tags outlined"></canvas>
+      <figcaption>Overhead camera</figcaption>
+    </figure>
+  </main>
   <aside>
     <h1>Niryo One pick and place</h1>
-    <p class="hint">Drag the cube or the coloured placement area on the table. Drag anywhere else to look around.</p>
-    <button id="run" class="primary" disabled>Pick and place</button>
-    <label class="check"><input id="gentle" type="checkbox"> Lower the cube before letting go</label>
+    <p class="hint">The robot finds the cubes by their ArUco tags. Drag the cubes or the tray on the table. Drag anywhere else to look around.</p>
+
+    <h2>Seen by the camera</h2>
+    <ul id="seen"></ul>
+    <button id="run" class="primary" disabled>Pick all</button>
     <div id="status" role="status">Loading the robot…</div>
     <ol id="stages"></ol>
 
-    <h2>Positions</h2>
-    <div class="fields">
+    <h2>Real positions</h2>
+    <div class="fields" id="fields">
       <span></span><span>x (cm)</span><span>y (cm)</span><span>turn (°)</span>
-      <span>Cube</span>
-      <input id="cube-x" type="number" step="1" aria-label="Cube x in centimetres">
-      <input id="cube-y" type="number" step="1" aria-label="Cube y in centimetres">
-      <input id="cube-turn" type="number" step="5" aria-label="Cube rotation in degrees">
-      <span>Placement</span>
-      <input id="place-x" type="number" step="1" aria-label="Placement x in centimetres">
-      <input id="place-y" type="number" step="1" aria-label="Placement y in centimetres">
     </div>
 
     <h2>Arm</h2>

@@ -5,17 +5,22 @@ import RAPIER from 'rapier';
 export const TABLE_TOP = 0.63;
 export const TABLE_RADIUS = 0.39;
 export const CUBE_HALF = 0.0138;
-export const CUBE_START = { x: -0.157, y: -0.216, turn: 0 };
-export const PLACE_START = { x: -0.187, y: 0.216 };
+const CUBES_START = [
+  { id: 1, x: -0.157, y: -0.216, turn: 0 },
+  { id: 2, x: -0.26, y: -0.1, turn: 0.45 },
+  { id: 3, x: -0.06, y: -0.3, turn: -0.6 },
+];
+const TRAY_START = { x: -0.16, y: 0.22 };
 
 const STEP = 1 / 120;
 const FINGER_TRAVEL = 0.01;       // joint position when open; the negative is fully closed
 const FINGER_SPEED = 0.05;        // m/s
 const FINGER_INNER = { left: 0.0130, right: 0.0119 };  // inner faces at joint position 0
 const STAGE_PAUSE = 0.2;          // s, after each stage
-const SETTLE_TIMEOUT = 2;         // s, for the cube to come to rest at the end
-const PLACEMENT = new THREE.Vector3(0.05, 0.05, 0.024);  // size of the trigger box
-const PLACEMENT_Z = 0.64;
+const SETTLE_TIMEOUT = 2;         // s, for the cubes to come to rest at the end
+const SLOT_SIZE = new THREE.Vector3(0.05, 0.05, 0.024);  // size of a slot's trigger box
+const SLOT_Z = 0.64;
+const SLOT_SPACING = 0.06;
 const STOPPED = 0.01;             // m/s, below this the cube counts as at rest
 
 export async function createSimulation(robot) {
@@ -23,13 +28,44 @@ export async function createSimulation(robot) {
   return new Simulation(robot);
 }
 
+class Cube {
+  constructor(id, start, body) {
+    Object.assign(this, { id, start, body, name: `SAMPLE-${String(id).padStart(3, '0')}` });
+    this.object = new THREE.Object3D();  // follows the physics body
+  }
+
+  moveTo({ x, y, turn }) {
+    this.body.setTranslation({ x, y, z: TABLE_TOP + CUBE_HALF + 0.0005 }, true);
+    this.body.setRotation(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), turn), true);
+    this.halt();
+    this.sync();
+  }
+
+  halt() {
+    this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+  }
+
+  sync() {
+    this.object.position.copy(this.body.translation());
+    this.object.quaternion.copy(this.body.rotation());
+    this.object.updateMatrixWorld();
+  }
+
+  get turn() {
+    const axis = new THREE.Vector3(1, 0, 0).applyQuaternion(this.object.quaternion);
+    return Math.atan2(axis.y, axis.x);
+  }
+
+  get atRest() { return new THREE.Vector3().copy(this.body.linvel()).length() < STOPPED; }
+}
+
 class Simulation {
   constructor(robot) {
     this.robot = robot;
-    this.cube = new THREE.Object3D();       // follows the physics body
-    this.placement = new THREE.Vector3();
+    this.tray = new THREE.Vector3();        // centre of the middle slot
     this.gripperClosed = false;
-    this.held = null;                       // cube pose relative to the gripper while it is held
+    this.held = null;                       // { cube, pose relative to the gripper } while holding one
     this.run = null;
     this.onStage = () => {};
     this.pendingTime = 0;
@@ -42,9 +78,7 @@ class Simulation {
       RAPIER.ColliderDesc.cylinder(TABLE_TOP / 2, TABLE_RADIUS).setTranslation(0, 0, TABLE_TOP / 2).setRotation(upright));
     this.world.createCollider(RAPIER.ColliderDesc.cuboid(20, 20, 0.1).setTranslation(0, 0, -0.1));
 
-    this.body = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCcdEnabled(true));
-    this.world.createCollider(
-      RAPIER.ColliderDesc.cuboid(CUBE_HALF, CUBE_HALF, CUBE_HALF).setFriction(0.7).setMass(0.05), this.body);
+    this.cubes = CUBES_START.map((start) => this.addCube(start));
 
     this.linkBodies = Object.entries(robot.hulls).map(([name, hull]) => {
       const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased());
@@ -55,6 +89,13 @@ class Simulation {
     this.reset();
   }
 
+  addCube({ id, ...start }) {
+    const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCcdEnabled(true));
+    this.world.createCollider(
+      RAPIER.ColliderDesc.cuboid(CUBE_HALF, CUBE_HALF, CUBE_HALF).setFriction(0.7).setMass(0.05), body);
+    return new Cube(id, start, body);
+  }
+
   reset() {
     this.stop();
     this.release();
@@ -63,49 +104,29 @@ class Simulation {
     this.robot.setJoint(this.robot.joints.gripper_joint_left, FINGER_TRAVEL);
     this.robot.setJoint(this.robot.joints.gripper_joint_right, -FINGER_TRAVEL);
     this.moveLinks(true);
-    this.placement.set(PLACE_START.x, PLACE_START.y, PLACEMENT_Z);
-    this.setCube(CUBE_START);
+    this.tray.set(TRAY_START.x, TRAY_START.y, SLOT_Z);
+    for (const cube of this.cubes) cube.moveTo(cube.start);
   }
 
-  // --- cube and placement ---------------------------------------------------------
-
-  setCube({ x, y, turn }) {
-    this.body.setTranslation({ x, y, z: TABLE_TOP + CUBE_HALF + 0.0005 }, true);
-    this.body.setRotation(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), turn), true);
-    this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
-    this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
-    this.syncCube();
+  /** Centres of the tray's slots, for the tray where it is or at another position. */
+  slots(tray = this.tray) {
+    return [-1, 0, 1].map((i) => new THREE.Vector3(tray.x + i * SLOT_SPACING, tray.y, SLOT_Z));
   }
 
-  syncCube() {
-    this.cube.position.copy(this.body.translation());
-    this.cube.quaternion.copy(this.body.rotation());
-    this.cube.updateMatrixWorld();
-  }
+  isHeld(cube) { return this.held?.cube === cube; }
 
-  /** Rotation about the vertical, whichever face the cube lies on. */
-  get cubeTurn() {
-    const axis = new THREE.Vector3(1, 0, 0).applyQuaternion(this.cube.quaternion);
-    if (Math.abs(axis.z) > 0.7) axis.set(0, 1, 0).applyQuaternion(this.cube.quaternion);
-    return Math.atan2(axis.y, axis.x);
-  }
-
-  get cubeOnTable() {
-    const { x, y, z } = this.cube.position;
-    return !this.held && Math.abs(z - TABLE_TOP - CUBE_HALF) < 0.004 && Math.hypot(x, y) < TABLE_RADIUS;
-  }
-
-  get cubeAtRest() {
-    return !this.held && new THREE.Vector3().copy(this.body.linvel()).length() < STOPPED;
-  }
-
-  /** 'outside', 'floating' (touching the area, or moving in it) or 'placed'. */
-  get placementState() {
-    const box = new THREE.Box3().setFromCenterAndSize(this.placement, PLACEMENT);
-    const reach = extentAlongAxes(this.cube.quaternion);
-    const bounds = new THREE.Box3().setFromCenterAndSize(this.cube.position, reach.multiplyScalar(2));
-    if (!box.intersectsBox(bounds)) return 'outside';
-    return this.cubeAtRest && box.containsPoint(this.cube.position) ? 'placed' : 'floating';
+  /** 'outside', 'floating' (a cube touches the slot, or moves in it) or 'placed'. */
+  slotState(slot) {
+    const box = new THREE.Box3().setFromCenterAndSize(slot, SLOT_SIZE);
+    let state = 'outside';
+    for (const cube of this.cubes) {
+      const bounds = new THREE.Box3().setFromCenterAndSize(
+        cube.object.position, extentAlongAxes(cube.object.quaternion).multiplyScalar(2));
+      if (!box.intersectsBox(bounds)) continue;
+      if (!this.isHeld(cube) && cube.atRest && box.containsPoint(cube.object.position)) return 'placed';
+      state = 'floating';
+    }
+    return state;
   }
 
   // --- gripper --------------------------------------------------------------------
@@ -117,19 +138,27 @@ class Simulation {
 
   release() {
     if (!this.held) return;
+    const { cube } = this.held;
     this.held = null;
-    this.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
-    this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
-    this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    cube.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
+    cube.halt();
   }
 
-  /** Joint positions at which the fingers touch the cube, or null if it is not between them. */
+  /** The cube between the fingers and the joint positions at which they touch it, or null. */
   fingerContact() {
-    const local = this.robot.tcp.worldToLocal(this.cube.position.clone());
+    for (const cube of this.cubes) {
+      const contact = this.contactWith(cube.object);
+      if (contact) return { cube, ...contact };
+    }
+    return null;
+  }
+
+  contactWith(object) {
+    const local = this.robot.tcp.worldToLocal(object.position.clone());
     if (Math.abs(local.x) > 0.018 || Math.abs(local.z) > 0.018) return null;
     const base = this.robot.links.gripper_base;
-    const centre = base.worldToLocal(this.cube.position.clone()).x;
-    const relative = base.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(this.cube.quaternion);
+    const centre = base.worldToLocal(object.position.clone()).x;
+    const relative = base.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(object.quaternion);
     const half = extentAlongAxes(relative).x;
     const left = centre + half - FINGER_INNER.left;
     const right = centre - half + FINGER_INNER.right;
@@ -152,8 +181,9 @@ class Simulation {
     if (stopped && contact) {
       // Both fingers touch the cube. It is carried rigidly from here on: friction between
       // kinematic fingers and a 3 cm cube is not something a real-time solver does reliably.
-      this.held = this.robot.tcp.matrixWorld.clone().invert().multiply(this.cube.matrixWorld);
-      this.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
+      const { cube } = contact;
+      this.held = { cube, pose: this.robot.tcp.matrixWorld.clone().invert().multiply(cube.object.matrixWorld) };
+      cube.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
     }
     return stopped;
   }
@@ -176,7 +206,7 @@ class Simulation {
   lowestPoint() {
     const arm = this.robot.lowestPoint();
     if (!this.held) return arm;
-    const cube = this.robot.tcp.matrixWorld.clone().multiply(this.held);
+    const cube = this.robot.tcp.matrixWorld.clone().multiply(this.held.pose);
     const reach = extentAlongAxes(new THREE.Quaternion().setFromRotationMatrix(cube)).z;
     return Math.min(arm, new THREE.Vector3().setFromMatrixPosition(cube).z - reach);
   }
@@ -202,7 +232,7 @@ class Simulation {
     const run = this.run;
     run.time += STEP;
     if (run.index === run.stages.length) {
-      if (this.cubeAtRest || run.time > SETTLE_TIMEOUT) {
+      if (this.cubes.every((cube) => cube.atRest) || run.time > SETTLE_TIMEOUT) {
         this.run = null;
         run.resolve('finished');
       }
@@ -238,9 +268,9 @@ class Simulation {
       body.setNextKinematicRotation(rotation);
     }
     if (this.held) {
-      this.robot.tcp.matrixWorld.clone().multiply(this.held).decompose(position, rotation, scale);
-      this.body.setNextKinematicTranslation(position);
-      this.body.setNextKinematicRotation(rotation);
+      this.robot.tcp.matrixWorld.clone().multiply(this.held.pose).decompose(position, rotation, scale);
+      this.held.cube.body.setNextKinematicTranslation(position);
+      this.held.cube.body.setNextKinematicRotation(rotation);
     }
   }
 
@@ -249,7 +279,7 @@ class Simulation {
     if (this.run) this.advanceRun(fingersStopped);
     this.moveLinks();
     this.world.step();
-    this.syncCube();
+    for (const cube of this.cubes) cube.sync();
   }
 
   /** Advances by `seconds` of real time in fixed steps. */

@@ -48,7 +48,7 @@ export function createViewer(container, { eye, target, extent }) {
   }).observe(container);
 
   return {
-    scene, camera, controls, canvas: renderer.domElement,
+    renderer, scene, camera, controls, canvas: renderer.domElement,
     /** Calls update(seconds since the last frame) and draws, every frame. */
     start(update) {
       let last = performance.now();

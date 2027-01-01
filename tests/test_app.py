@@ -1,5 +1,7 @@
 import asyncio
 
+import cv2
+import numpy as np
 import pytest
 
 from server.app import create_app
@@ -28,7 +30,7 @@ async def test_plan(client):
 
 @pytest.mark.parametrize("change, status", [
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"pick": ["a", 0, 0]}, 400),
-    ({"pick": [float("nan"), 0, 0]}, 400), ({"pick_yaw": "x"}, 400), ({"pick": [2, 0, 0.6438]}, 422),
+    ({"pick": [float("nan"), 0, 0]}, 400), ({"pick_yaw": "x"}, 400), ({"obstacles": [[1]]}, 400), ({"pick": [2, 0, 0.6438]}, 422),
 ])
 async def test_bad_plans(client, change, status):
     response = await client.post("/api/plan", json=PLAN | change)
@@ -86,3 +88,12 @@ async def test_object_pose(client):
 async def test_other_sites_cannot_connect(client):
     response = await client.get("/ws", headers={"Origin": "http://evil.example"})
     assert response.status == 403
+
+
+async def test_detect(client):
+    blank = cv2.imencode(".jpg", np.zeros((960, 1280), np.uint8))[1].tobytes()
+    response = await client.post("/api/detect", data=blank, headers={"Content-Type": "image/jpeg"})
+    assert response.status == 200 and await response.json() == {"detections": []}
+    for data, content_type in ((b"nope", "image/jpeg"), (blank, "text/plain")):
+        response = await client.post("/api/detect", data=data, headers={"Content-Type": content_type})
+        assert response.status == 400

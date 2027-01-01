@@ -1,4 +1,4 @@
-// One-off conversion of the table and cube FBX files to GLB. The results are committed.
+// One-off conversion of the table's FBX file to GLB. The result is committed.
 //   npm i three && node convert_fbx.mjs <in.fbx> <out.glb> <scale>
 import fs from 'node:fs';
 globalThis.document = { createElementNS: () => ({ addEventListener() {}, removeEventListener() {} }) };
