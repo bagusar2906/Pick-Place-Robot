@@ -5,7 +5,7 @@ import pytest
 
 from server.cell import PARKING
 from server.drive import OBSTACLES, drive
-from server.floor import RACK_FOOTPRINTS, THING_ROOM, find_things, obstacle
+from server.floor import RACK_FOOTPRINTS, THING_ROOM, find_base, find_things, obstacle
 from server.planner import HOME, Planner, PlanningError
 
 BOX = ((-1.65, 0.95), 0.4, (0.2, 0.15))
@@ -116,3 +116,26 @@ def test_drives_away_from_a_thing_beside_it():
     thing = {"centre": [-0.6, 0.55], "yaw": 0, "half": [0.1, 0.1]}
     assert obstacle(thing).blocks((-0.6, 0), (-0.6, 0.001))
     assert Planner(base=(-0.6, 0, 0)).drive_to(HOME, (-0.6, -1.02, 0), [thing])
+
+
+@pytest.mark.parametrize("place", [*PARKING.values(), (-3.3, 1.5, 3), (-4.9, 1.5, 0), (-4.9, -1.5, 2), (-2, 0, 3.1), (-3.3, 2.7, -0.7)])
+@pytest.mark.parametrize("things", [[], [BOX, ((-2.4, -1.2), 0.3, (0.17, 0.17))]])
+def test_finds_its_place_by_the_racks(place, things):
+    """Also with things around that are not on the map."""
+    for error in ((0, 0, 0), (0.2, -0.15, 0.08), (-0.1, 0.25, -0.07)):
+        base = find_base(scan(place, things, error), np.add(place, error))
+        assert base and math.dist(base[:2], place[:2]) < 0.04 and abs(base[2] - place[2]) < 0.02
+
+
+def test_does_not_guess_its_place():
+    assert find_base([], (0, 0, 0)) is None
+    circle = [(2 * math.cos(a), 2 * math.sin(a)) for a in np.linspace(0, 6, 90)]
+    assert find_base(circle, (0, 0, 0)) is None
+
+
+def test_drives_around_the_first_row_to_the_second():
+    for start in ("table", "left", "right", "back left"):
+        for goal in ("far back left", "far back right"):
+            way = [p["base"] for p in drive(PARKING[start], PARKING[goal])]
+            assert max(abs(y) for x, y, _ in way if x < -3.5) > 1.4
+            assert not any(o.blocks(a[:2], b[:2]) for o in OBSTACLES for a, b in zip(way, way[1:]))

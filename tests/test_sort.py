@@ -4,7 +4,8 @@ from itertools import combinations
 import pytest
 
 from server.cell import CELL, SLOTS
-from server.sort import AROUND, READING_ORDER, NoRoom, sort_moves, targets
+from server.drive import are_close
+from server.sort import AROUND, READING_ORDER, NoRoom, Tray, share_moves, sort_moves, targets
 
 TRAY = len(CELL["tray"]["slots"])
 ALL = [slot for rack in AROUND for slot in READING_ORDER[rack]]
@@ -39,7 +40,7 @@ def test_reading_order():
 @pytest.mark.parametrize("seed", range(8))
 def test_sorts(rack, seed):
     rng = random.Random(seed)
-    slots = rng.sample(range(len(SLOTS)), rng.choice((20, 60, 85, 90)))
+    slots = rng.sample(range(len(SLOTS)), rng.choice((20, 90, 235, 240)))
     books = list(enumerate(slots, 1))
     moves = sort_moves(books, rack)
     where, _ = carry_out(books, moves)
@@ -69,11 +70,11 @@ def test_swapped_books_need_no_empty_place():
     assert len(sort_moves(books, "left")) == 3  # one waits on the tray
 
 
-@pytest.mark.parametrize("rack", [None, "back"])
+@pytest.mark.parametrize("rack", [None, "back left"])
 def test_goes_on_after_a_stop(rack):
     """Anywhere on the way, with what is on the tray then."""
     rng = random.Random(5)
-    books = list(enumerate(rng.sample(range(len(SLOTS)), 86), 1))
+    books = list(enumerate(rng.sample(range(len(SLOTS)), 236), 1))
     moves, loads = sort_moves(books, rack), set()
     for stop in range(0, len(moves), 3):
         where, _ = carry_out(books, moves[:stop])
@@ -99,7 +100,64 @@ def test_drives_little():
     """Several books change racks with each drive."""
     rng = random.Random(3)
     for _ in range(5):
-        books = list(enumerate(rng.sample(range(len(SLOTS)), 85), 1))
+        books = list(enumerate(rng.sample(range(len(SLOTS)), 235), 1))
         moves = sort_moves(books)
         _, drives = carry_out(books, moves)
-        assert drives < 40
+        assert drives < 200
+
+
+def time_taken(books, moves, robots):
+    """Carries out the moves, with every robot waiting only for those before that have the same book or place. Returns the seconds it takes."""
+    where, clocks, at, ready = dict(books), [0] * robots, [None] * robots, {}
+    for book, slot, robot in moves:
+        before = where[book]
+        racks = {SLOTS[i].rack for i in (before, slot) if not isinstance(i, Tray)}
+        assert len(racks) == 1 and all(i == Tray(robot) for i in (before, slot) if isinstance(i, Tray)), "robots do not share a tray"
+        assert isinstance(slot, Tray) or slot not in where.values()
+        rack, = racks
+        keys = [before, slot, book, *(name for name in AROUND if are_close(name, rack))]
+        done = max(clocks[robot] + 10 * (at[robot] != rack), *(at for key in keys for other, at in [ready.get(key, (robot, 0))] if other != robot), 0) + 12
+        clocks[robot], at[robot], where[book] = done, rack, slot
+        ready.update(dict.fromkeys(keys, (robot, done)))
+        assert list(where.values()).count(Tray(robot)) <= TRAY
+    return max(clocks), where
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_two_robots_share_the_sorting(seed):
+    rng = random.Random(seed)
+    books = list(enumerate(rng.sample(range(len(SLOTS)), rng.choice((60, 235, 240))), 1))
+    alone, _ = time_taken(books, share_moves(books), 1)
+    moves = share_moves(books, at=[None, "back left"])
+    together, where = time_taken(books, moves, 2)
+    assert {robot for *_, robot in moves} == {0, 1} and together < 0.85 * alone
+    places = [ALL.index(where[book]) for book, _ in books]
+    assert places == sorted(places)
+
+
+def test_two_robots_go_on_after_a_stop():
+    rng = random.Random(8)
+    books = list(enumerate(rng.sample(range(len(SLOTS)), 238), 1))
+    moves = share_moves(books, at=[None, None])
+    for stop in range(0, len(moves), 9):
+        _, where = time_taken(books, moves[:stop], 2)
+        rest = [(book, where[book]) for book, _ in books]
+        for rack in (None, "left") if list(where.values()).count(Tray(0)) + list(where.values()).count(Tray(1)) < 2 else (None,):
+            _, end = time_taken(rest, share_moves(rest, rack, [None, None]), 2)
+            assert not any(isinstance(slot, Tray) for slot in end.values())
+
+
+def test_one_rack_is_for_one_robot():
+    order = READING_ORDER["left"]
+    books = list(enumerate(reversed(order), 1))
+    assert {robot for *_, robot in share_moves(books, "left", ["left", None])} == {0}
+
+
+def test_no_robot_gets_stuck_with_a_full_tray():
+    """Books that swap places with one in another rack must not fill up the tray: nothing could be put away then."""
+    for seed in range(24):
+        books = list(enumerate(random.Random(seed).sample(range(len(SLOTS)), 235), 1))
+        alone, _ = time_taken(books, share_moves(books), 1)
+        moves = share_moves(books, at=[None, None])
+        assert time_taken(books, moves, 2)[0] < 0.75 * alone, seed
+        assert all(sum(robot == r for *_, robot in moves) > 0.35 * len(moves) for r in (0, 1)), seed

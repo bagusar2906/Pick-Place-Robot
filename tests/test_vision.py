@@ -28,7 +28,7 @@ def photo(camera, tags, noise=3):
     for tag, (centre, right, up) in tags:
         face = cv2.copyMakeBorder(cv2.aruco.generateImageMarker(DICTIONARY, tag, 192), *[24] * 4,
                                   cv2.BORDER_CONSTANT, value=255)
-        half = (CELL["landmarks"]["tag"] if tag > 300 else COVER_TAG_SIZE if tag > 99 else tag_size(thickness_of(tag))) / 2 * 240 / 192
+        half = (CELL["landmarks"]["tag"] if tag > 900 else COVER_TAG_SIZE if tag > 300 else tag_size(thickness_of(tag))) / 2 * 240 / 192
         world = [np.add(centre, np.multiply(right, u) + np.multiply(up, v))
                  for u, v in ((-half, half), (half, half), (half, -half), (-half, -half))]
         target = ((camera.to_pixels(world) + 0.5) * scale - 0.5).astype(np.float32)
@@ -74,13 +74,13 @@ def test_wrist_camera_reads_the_spine(vision, side):
 
 
 @pytest.mark.parametrize("below", [0, 0.03, 0.045, 0.077, 0.12, 0.18])
-@pytest.mark.parametrize("flat, hundreds, side", [("front", 100, 1), ("back", 200, -1)])
-def test_measures_the_height_of_a_pile(vision, below, flat, hundreds, side):
+@pytest.mark.parametrize("flat, block, side", [("front", 300, 1), ("back", 600, -1)])
+def test_measures_the_height_of_a_pile(vision, below, flat, block, side):
     for x, y, yaw in ((0.63, -0.35, -0.5), (0.75, 0.3, 2.0)):
         place = Place((x, y, TABLE["top"] + below + thickness_of(3) / 2), yaw, flat=flat)
         book = place.pose()
         tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2)
-        (found,) = vision.detect(photo(vision.cameras["table"], [(hundreds + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
+        (found,) = vision.detect(photo(vision.cameras["table"], [(block + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
         json.dumps(found)  # the web server has to send it
         assert (found["id"], found["flat"], found["on_pile"], found["on_table"]) == (3, flat, below > 0, True)
         assert found["thickness"] == thickness_of(3) and math.dist(found["position"][:2], place.position[:2]) < 0.002
@@ -93,7 +93,7 @@ def test_one_entry_for_a_book_seen_twice(vision):
     place = Place((0.63, -0.3, TABLE["top"] + thickness_of(3) / 2), 0, flat="front")
     book = place.pose()
     cover = (book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2), book[:3, 0], book[:3, 2])
-    (found,) = vision.detect(photo(vision.cameras["table"], [(103, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
+    (found,) = vision.detect(photo(vision.cameras["table"], [(303, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
     assert found["flat"] == "front" and found["on_table"]
 
 
@@ -104,7 +104,7 @@ def test_reads_the_tag_of_any_thickness(vision, number):
 
 
 def test_notices_a_book_at_an_impossible_height(vision):
-    (found,) = vision.detect(photo(vision.cameras["table"], [(101, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))]))
+    (found,) = vision.detect(photo(vision.cameras["table"], [(301, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))]))
     assert not found["on_table"]
 
 
@@ -146,14 +146,22 @@ def test_finds_the_base_where_it_is_parked(vision, name):
 
 
 def test_finds_the_base_well_enough_to_park_from_further_away(vision):
-    for base in ((-0.55, 1.0, 1.5), (-0.7, 0.95, 1.75)):
+    for base in ((-0.65, 1.0, 1.5), (-0.8, 0.95, 1.75)):
         _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(base)))
         shift, turn = off_by(location, base)
         assert location["at"] == "left" and shift < 0.03 and turn < math.radians(1.5)
 
 
+def test_tells_racks_side_by_side_apart(vision):
+    """In front of one, turned a little to the other. It can measure from the one it is asked for."""
+    photo_ = photo(vision.cameras["base"], landmarks_from((-1.16, 1.0, math.pi / 2)))
+    for name in ("left", "far left"):
+        _, location = vision.find_base(photo_, name)
+        assert location["at"] == name and off_by(location, (-1.16, 1.0, math.pi / 2))[0] < 0.03
+
+
 def test_one_tag_is_reported_as_one(vision):
-    _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(PARKING["left"], ["left"], hidden=[303])))
+    _, location = vision.find_base(photo(vision.cameras["base"], landmarks_from(PARKING["left"], ["left"], hidden=[903])))
     assert location is None or location["tags"] == 1
 
 
@@ -162,24 +170,40 @@ def test_no_location_without_landmarks(vision):
 
 
 def test_the_other_cameras_leave_the_landmarks_out(vision):
-    assert vision.detect(photo(vision.cameras["table"], [(303, flat(0.76, 0, 0))])) == []
+    assert vision.detect(photo(vision.cameras["table"], [(903, flat(0.76, 0, 0))])) == []
 
 
 def test_reads_which_book_is_in_which_slot(vision):
-    """The camera 0.45 m in front of the third shelf of the back rack, with one place empty."""
+    """The camera 0.45 m in front of the third shelf of the back left rack, with one place empty."""
     camera = vision.cameras["wrist"]
-    shelf = [i for i, slot in enumerate(SLOTS) if slot.rack == "back"][12:18]
+    shelf = [i for i, slot in enumerate(SLOTS) if slot.rack == "back left"][12:18]
     yaw, height = SLOTS[shelf[0]].yaw, SLOTS[shelf[0]].position[2]
     ahead, left = np.array([math.cos(yaw), math.sin(yaw), 0]), np.array([-math.sin(yaw), math.cos(yaw), 0])
     tool = np.eye(4)
     tool[:3, :3] = np.column_stack([-left, (0, 0, -1), ahead]) @ camera.axes
-    tool[:3, 3] = np.array([-2.8, 0, height]) - 0.45 * ahead - tool[:3, :3] @ camera.position
-    books = dict(zip(shelf, (4, 88, 17, None, 30, 61)))
+    tool[:3, 3] = np.array([-3.8, 0.5, height]) - 0.45 * ahead - tool[:3, :3] @ camera.position
+    books = dict(zip(shelf, (4, 88, 17, None, 130, 61)))
     tags = []
     for i, book in books.items():
         spine = np.array(SLOTS[i].position) - ahead * LENGTH / 2
         if book:
             tags.append((book, ((spine - tool[:3, 3]) @ tool[:3, :3], -left @ tool[:3, :3], np.array([0, 0, 1]) @ tool[:3, :3])))
+    # Where the empty place is, a book far behind the rack can be seen.
+    gap = next(i for i, book in books.items() if not book)
+    spine = (np.array(SLOTS[gap].position) - ahead * LENGTH / 2 - tool[:3, 3]) @ tool[:3, :3]
+    behind = camera.position + 2.6 * (spine - camera.position)
+    tags.append((236, (behind, -left @ tool[:3, :3], np.array([0, 0, 1]) @ tool[:3, :3])))
     found, slots = vision.read_shelves(photo(camera, tags), tool)
+    assert "slot" not in next(d for d in found if d["id"] == 236)
+    found = [d for d in found if d["id"] != 236]
     assert {d["slot"]: d["id"] for d in found} == {i: book for i, book in books.items() if book}
     assert set(shelf) <= set(slots)
+
+
+def test_tags_of_racks_side_by_side_do_not_touch():
+    """A rack may stand 4 cm off the map (RACK_SHIFT in cell.js). A plate in front of another would hide the edge of its tag."""
+    marks, sides = CELL["landmarks"], CELL["rack"]["sides"]
+    for i, one in enumerate(sides):
+        for other in sides[i + 1:]:
+            if one["angle"] == other["angle"]:
+                assert math.dist(one["position"], other["position"]) > 2 * marks["rack"] + marks["face"] + 2 * 0.04 + 0.01

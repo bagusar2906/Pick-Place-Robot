@@ -14,7 +14,7 @@ from functools import lru_cache
 import numpy as np
 
 from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, TRAY_BOX, Box, book_box, pile_below, to_base
-from .drive import drive
+from .drive import drive, robot_at
 from .floor import obstacle
 from .kinematics import Robot, rotation, translation
 from .vision import VIEWS, Camera
@@ -101,6 +101,11 @@ class PlanningError(Exception):
         self.target = target
 
 
+def bounds_of(boxes):
+    """n x 6: the lowest and highest x, y and z of each box."""
+    return np.array([box.bounds() for box in boxes]).reshape(-1, 6)
+
+
 def parked(base, parking):
     """Whether a base is at a parking place, as well as a robot can park."""
     return math.dist(base[:2], parking[:2]) < 0.05 and abs(math.remainder(base[2] - parking[2], 2 * math.pi)) < 0.1
@@ -137,6 +142,24 @@ class Planner:
 
     # --- validity -----------------------------------------------------------------
 
+    @property
+    def books(self):
+        """Boxes of the books in the way. Set the whole list to change it."""
+        return self._books
+
+    @books.setter
+    def books(self, boxes):
+        self._books, self.bounds = tuple(boxes), bounds_of(boxes)
+
+    def hits_book(self, parts, margin):
+        """Whether any point of the parts (3 x n each) is inside a book. Only books whose surroundings a part gets to are looked at closely."""
+        for points in parts:
+            low, high = points.min(axis=1) - margin, points.max(axis=1) + margin
+            near = ((self.bounds[:, :3] <= high) & (self.bounds[:, 3:] >= low)).all(axis=1)
+            if any(self.books[i].hit_by(points, margin) for i in np.flatnonzero(near)):
+                return True
+        return False
+
     def is_free(self, q, carried=None, reaching=False):
         """Whether nothing collides. `reaching` allows going between the shelves, and smaller gaps.
 
@@ -169,7 +192,7 @@ class Planner:
         margin = TIGHT if reaching else self.clearance
         if reaching and carried is not None:
             parts[5] = hands
-            if any(box.hit_by(book, -0.0005) for box in (self.table, TRAY_BOX, *self.boards, *self.books)):
+            if any(box.hit_by(book, -0.0005) for box in (self.table, TRAY_BOX, *self.boards)) or self.hits_book([book], -0.0005):
                 return False
         points = np.hstack(parts[1:])
         if carried is None and reaching and self.touched and self.touched.hit_by(points, -0.0005):
@@ -178,7 +201,7 @@ class Planner:
             return False
         if any(box.hit_by(points, margin) for box in (self.boards if reaching else self.blocks)):
             return False
-        return not any(box.hit_by(points, margin) for box in (TRAY_BOX, *self.books))
+        return not TRAY_BOX.hit_by(points, margin) and not self.hits_book(parts[1:], margin)
 
     def edge_is_free(self, a, b, carried=None):
         """Checks the joint move from a to b, without a itself: coarsely first, as most collisions are large."""
@@ -360,15 +383,16 @@ class Planner:
                 return path
         raise PlanningError("The arm is too close to something. Move it clear by hand, or reset the scene.")
 
-    def drive_to(self, joints, goal, things=()):
-        """Plans folding the arm, if it is not, and driving to the base pose `goal`, around the `things` that floor.py found."""
+    def drive_to(self, joints, goal, things=(), robots=()):
+        """Plans folding the arm, if it is not, and driving to the base pose `goal`, around the `things` that floor.py found
+        and the other `robots`, given by where their bases stand."""
         away = self._start(joints)
         stages = []
         if np.abs(away[0] - HOME).max() > 0.01:
             stages.append(("fold", away[:-1] + self.joint_path(away[-1], HOME), None))
-        around = [obstacle(thing) for thing in things]
+        around = [*(obstacle(thing) for thing in things), *(robot_at(base) for base in robots)]
         points = drive(self.base, goal, around)
-        if points is None and things and drive(self.base, goal):
+        if points is None and around and drive(self.base, goal):
             if any(o.blocks(goal[:2], np.add(goal[:2], 1e-3)) for o in around):
                 raise PlanningError("Something stands where the robot has to go.", "floor")
             raise PlanningError("Something is in the way, and there is no way around it.", "floor")

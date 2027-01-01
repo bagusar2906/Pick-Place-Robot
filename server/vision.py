@@ -24,7 +24,8 @@ SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "cam
 # The covers' tags are 60 mm wide. The camera sees them 0.2 mm smaller, which would make a pile seem 4 mm lower.
 VIEWS, COVER_TAG_SIZE = SETTINGS["views"], SETTINGS["cover_tag_size"]
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_1000)
-COVERS = {1: "front", 2: "back"}  # by the hundreds of the tag, see tools/make_tags.py
+MOST_BOOKS = CELL["book"]["most"]
+COVERS = {1: "front", 2: "back"}  # by tag // MOST_BOOKS, see tools/make_tags.py
 SIZE_TOLERANCE = 0.08  # a tag that looks this much too big or small is not on a book standing on the table
 FIRST_LANDMARK = CELL["landmarks"]["first_tag"]
 MAX_PIXEL_ERROR = 2.0
@@ -68,9 +69,14 @@ class Camera:
 class Vision:
     def __init__(self):
         self.cameras = {view: Camera(data) for view, data in VIEWS.items()}
-        self.parameters = cv2.aruco.DetectorParameters()
-        self.parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        self.parameters.cornerRefinementWinSize = 3  # a module is only about 7 pixels wide
+        self.detectors = {}
+        for view in self.cameras:
+            parameters = cv2.aruco.DetectorParameters()
+            parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+            parameters.cornerRefinementWinSize = 3  # a module is only about 7 pixels wide
+            if view == "base":
+                parameters.adaptiveThreshConstant = 2  # with the usual 7 it misses a tag of a rack now and then
+            self.detectors[view] = cv2.aruco.ArucoDetector(DICTIONARY, parameters)
 
     def detect(self, encoded, view="table"):
         """Books in an encoded (JPEG or PNG) image from camera `view`. Raises ValueError for bad input."""
@@ -79,10 +85,10 @@ class Vision:
         for tag, pixels in self._tags(encoded, view):
             if tag >= FIRST_LANDMARK:
                 continue
-            hundreds, number = divmod(tag, 100)
+            side, number = divmod(tag, MOST_BOOKS)
             book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
             if view == "table":
-                book |= self._locate(camera, pixels, COVERS.get(hundreds), thickness_of(number))
+                book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number))
             # The camera above can also see the top edge of a book that lies, at a slant. Keep the better tag.
             if number not in found or book.get("on_table") and not found[number].get("on_table"):
                 found[number] = book
@@ -103,21 +109,24 @@ class Vision:
         room = (pixels - (TAG_ROOM * scale)[:, None] > 0) & (pixels + (TAG_ROOM * scale)[:, None] < camera.size)
         detections = []
         for tag, corners in self._tags(encoded, "wrist"):
-            if tag >= 100:
+            if tag >= MOST_BOOKS:
                 continue  # not on a spine
             found = {"id": tag, "name": f"BOOK-{tag:03d}", "corners": np.round(corners, 2).tolist()}
             if len(near):
                 off = np.linalg.norm(pixels - corners.mean(axis=0), axis=1) / scale
-                if off.min() < HALF_PITCH:
+                size = np.linalg.norm(corners - np.roll(corners, -1, axis=0), axis=1).mean() / scale[off.argmin()]
+                # Over the top shelf it also sees books in the row behind, which look too small.
+                if off.min() < HALF_PITCH and size > tag_size(thickness_of(tag)) / 2:
                     found["slot"] = int(near[off.argmin()])
             detections.append(found)
         return detections, near[room.all(axis=1)].tolist()
 
-    def find_base(self, encoded):
+    def find_base(self, encoded, at=None):
         """Where the robot is, from a picture of the camera on its base.
 
         Returns (detections, location). The location is None without a landmark in sight, else the base pose on
         the map, by which landmark it was measured ("at"), from how many tags, and the error in pixels.
+        That is the landmark `at` if it is in sight, else the one that can be seen best.
         """
         seen = {tag: pixels for tag, pixels in self._tags(encoded, "base") if tag >= FIRST_LANDMARK}
         size = lambda pixels: np.linalg.norm(pixels - np.roll(pixels, -1, axis=0), axis=1).mean()
@@ -126,9 +135,9 @@ class Vision:
             mine = [tag for tag in tags if tag in seen]
             detections += [{"id": tag, "name": name, "corners": np.round(seen[tag], 2).tolist()} for tag in mine]
             if mine:
-                options.append((len(mine), max(size(seen[tag]) for tag in mine), name, mine))
+                options.append((name == at, len(mine), max(size(seen[tag]) for tag in mine), name, mine))
         # Landmarks are never mixed, as they may be off the map in different ways.
-        for count, _, name, mine in sorted(options, reverse=True):
+        for _, count, _, name, mine in sorted(options, reverse=True):
             base, error = self._solve_base(
                 np.vstack([LANDMARKS[name][tag] for tag in mine]), np.vstack([seen[tag] for tag in mine]))
             if error < MAX_PIXEL_ERROR:
@@ -179,7 +188,7 @@ class Vision:
             raise ValueError("the body is not a readable image")
         if image.shape[::-1] != camera.size:
             raise ValueError("the image must be {} x {} pixels".format(*camera.size))
-        corners, ids, _ = cv2.aruco.ArucoDetector(DICTIONARY, self.parameters).detectMarkers(TO_LIGHT[image])
+        corners, ids, _ = self.detectors[view].detectMarkers(TO_LIGHT[image])
         return sorted(((tag, pixels.reshape(4, 2)) for tag, pixels in zip([] if ids is None else ids.ravel().tolist(), corners)),
                       key=lambda item: item[0])
 

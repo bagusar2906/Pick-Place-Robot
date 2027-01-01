@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, thickness_of
-from server.drive import BASE, OBSTACLES, drive, find_way
+from server.drive import BASE, OBSTACLES, ROBOT_ROOM, are_close, drive, find_way, robot_at
 from server.kinematics import Robot, level_pose, translation
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
 from server.vision import VIEWS, Vision
@@ -36,7 +36,7 @@ def test_out_of_reach_has_no_solution():
 
 
 def test_places():
-    assert len(SLOTS) == 90 and len(SPOTS) == 5
+    assert len(SLOTS) == 240 and len(SPOTS) == 5
     for rack in RACKS:
         for slot in rack.slots:
             assert not rack.boards.hit_by(np.transpose([slot.position]))
@@ -296,9 +296,9 @@ def test_drives_between_all_parking_places(planner):
 
 
 def test_backs_out_instead_of_turning_around():
-    points = drive(PARKING["left"], (-0.6, 1.02, math.pi / 2))
+    points = drive(PARKING["left"], (-0.7, 1.02, math.pi / 2))
     assert all(p["base"][2] == pytest.approx(math.pi / 2, abs=1e-4) for p in points)
-    check_drive(points, PARKING["left"], (-0.6, 1.02, math.pi / 2))
+    check_drive(points, PARKING["left"], (-0.7, 1.02, math.pi / 2))
 
 
 def test_drives_away_from_something_too_close():
@@ -360,3 +360,29 @@ def test_looks_at_every_shelf(planner, name):
         assert {i for i, slot in enumerate(SLOTS) if slot.rack == name} == set(seen)
     with pytest.raises(PlanningError, match="not parked"):
         planner.scan(HOME, name)
+
+
+def test_robots_have_room_for_each_other():
+    """Whoever stands at a parking place or waits leaves the way free to all places that are not right beside it."""
+    waiting = [(x, y, math.radians(angle)) for x, y, angle in CELL["waiting"]]
+    for there in [*PARKING, *waiting]:
+        other = PARKING.get(there, there) if isinstance(there, str) else there
+        free = [pose for name, pose in PARKING.items() if not isinstance(there, str) or not are_close(name, there)]
+        for start in free:
+            for goal in [*free, *(pose for pose in waiting if pose != other)]:
+                way = drive(start, goal, [robot_at(other)])
+                assert way and min(math.dist(p["base"][:2], other[:2]) for p in way) > ROBOT_ROOM - 0.01
+
+
+def test_quick_check_for_books_misses_nothing():
+    """Passing over books that are far from the arm gives the same answer as looking at every one."""
+    planner = Planner(None, [replace(slot, thickness=thickness_of(i + 1)) for i, slot in enumerate(SLOTS)], PARKING["left"])
+    rng, hits = np.random.default_rng(0), 0
+    for _ in range(300):
+        frames = planner.robot.link_frames(HOME + rng.uniform(-1.5, 1.5, 6))
+        parts = [frame[:3, :3] @ surface + frame[:3, 3:] for frame, surface in zip(frames, planner.robot.surfaces)]
+        for margin in (0.01, -0.0005):
+            hit = any(box.hit_by(np.hstack(parts), margin) for box in planner.books)
+            assert planner.hits_book(parts, margin) == hit
+            hits += hit
+    assert 10 < hits < 590

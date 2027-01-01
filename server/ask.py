@@ -20,7 +20,7 @@ EXAMPLES = 'Try "bring me the chess book", "put the physics books in the left ra
 MODEL = "claude-opus-5-6"
 MODEL_TIMEOUT = 30  # s
 
-NUMERALS = {"i": 1, "ii": 2, "iii": 3, "iv": 4} | {str(n): n for n in range(1, 10)}
+NUMERALS = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8} | {str(n): n for n in range(1, 10)}
 COUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 SHELF = r"(?:bookcases?|bookshel(?:f|ves)|book shel(?:f|ves)|racks?|shel(?:f|ves))"
 RACK = "|".join(map(re.escape, RACK_NAMES))
@@ -70,6 +70,9 @@ def understand(text, books):
 
 
 def _read(part, books, before):
+    unclear = re.search(rf"\b(?:the|of|in|to|from) (?:far )?back {SHELF}\b", part)
+    if unclear:
+        raise NotUnderstood(f"Which one? The racks are called {', '.join(RACK_NAMES)}.")
     wish = Wish(" ".join(re.sub(r"[^\w\s-]", " ", part).split()))
     drive = wish.take(rf"(?:drive|go|move|come)(?: back| over)? (?:to|in front of) (?:the )?(?:({RACK}) ?{SHELF}|(table))")
     if drive:
@@ -137,7 +140,7 @@ def _books_named(wish, books):
     named, before = [], wish.text
     for name in sorted(subjects, key=len, reverse=True):
         stem = re.escape(name.rstrip("s")) + "s*"
-        while match := wish.take(rf"{stem}(?:(?: books?)?(?: (?:volume|vol|part|number))? ({'|'.join(NUMERALS)}))?(?! (?:left|right|back) )"):
+        while match := wish.take(rf"{stem}(?:(?: books?)?(?: (?:volume|vol|part|number))? ({'|'.join(NUMERALS)}))?(?! (?:{RACK}) )"):
             named.append((name, match[1]))
     for name, numeral in sorted(named, key=lambda item: before.find(item[0].rstrip("s"))):
         volumes = subjects[name]
@@ -214,8 +217,8 @@ def describe(actions, books):
 
 # --- Claude ---------------------------------------------------------------------------
 
-SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot can move books between a table and three \
-racks ({", ".join(RACK_NAMES)}), drive to one of these places, take stock, and sort the racks.
+SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot can move books between a table and \
+the racks ({", ".join(RACK_NAMES)}), drive to one of these places, take stock, and sort the racks.
 
 - "move" takes books, given by their ids from the list, to "table", to one of the racks, or to "racks" when any rack will do. \
 Bringing a book to somebody means taking it to the table.

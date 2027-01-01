@@ -1,4 +1,4 @@
-// Things on the floor that are not on the robot's map, and the laser scanner in its base that sees them.
+// Things on the floor that are not on the robots' map, and the laser scanners in their bases that see them.
 import * as THREE from 'three';
 import { standRack } from './cell.js';
 
@@ -8,13 +8,14 @@ const PERSON = { radius: 0.17, speed: 0.6, patience: 2 };  // m, m/s, s
 const ROBOT_ROOM = 0.8;    // m from the middle of the robot at which a person stops
 const MOST_BOXES = 6;
 // Where somebody walks: points on the floor, and from which to which.
-const WALK = [[-2.3, 1.3], [-1.15, 0.45], [-1.15, -0.45], [-2.3, -1.3], [0.4, -1.4], [0.4, 1.4]];
+const WALK = [[-2.4, 1.0], [-1.3, 0.45], [-1.3, -0.45], [-2.4, -1.0], [0.4, -1.4], [0.4, 1.4]];
 const PATHS = [[1], [0, 2, 5], [1, 3, 4], [2], [2], [1]];
 const any = (list) => list[Math.floor(Math.random() * list.length)];
 
 export class Floor {
-  constructor(robot, cell) {
-    Object.assign(this, { robot, cell, things: [], scanned: null, age: Infinity });
+  constructor(robots, cell) {
+    Object.assign(this, { robots, cell, things: [], time: 0 });
+    this.scans = new Map();          // robot -> { time, points } of its latest scan
     this.group = new THREE.Group();  // the models of the things
     /** What the scanner can see of the racks and of the table's legs, as line pieces [x, y, dx, dy]. */
     this.walls = cell.realSides.flatMap((side) => {
@@ -44,12 +45,11 @@ export class Floor {
 
   /** Puts a box where the robot drives, but not where it parks. Returns whether there was room. */
   addBox() {
-    const keep = this.cell.parking.flatMap(({ x, y, turn }) => [0, 0.6].map((back) => [x - back * Math.cos(turn), y - back * Math.sin(turn)]));
-    const [robotX, robotY] = this.robot.pose;
+    const keep = [...this.cell.parking, ...this.cell.waiting].flatMap(({ x, y, turn }) => [0, 0.6].map((back) => [x - back * Math.cos(turn), y - back * Math.sin(turn)]));
     if (this.things.filter(({ person }) => !person).length >= MOST_BOXES) return false;
     for (let tries = 0; tries < 3000; tries++) {
-      const x = -2.1 + 2.6 * Math.random(), y = -1.5 + 3 * Math.random();
-      if (keep.every(([a, b]) => Math.hypot(a - x, b - y) > 1) && Math.hypot(robotX - x, robotY - y) > 0.9
+      const x = -4.5 + 5 * Math.random(), y = -2 + 4 * Math.random();
+      if (keep.every(([a, b]) => Math.hypot(a - x, b - y) > 1) && this.robots.every(({ pose }) => Math.hypot(pose[0] - x, pose[1] - y) > 0.9)
         && this.things.every((thing) => Math.hypot(thing.x - x, thing.y - y) > 0.5) && !(x > 0.1 && Math.abs(y) < 0.9)) {
         this.add({ x, y, turn: Math.random() * Math.PI, half: BOX.half });
         return true;
@@ -77,7 +77,7 @@ export class Floor {
 
   /** Lets the person walk on. People do not walk into robots or boxes: they stop, and turn around if that does not help. */
   step(seconds) {
-    this.age += seconds;
+    this.time += seconds;
     const person = this.person;
     if (!person || person.grabbed) return;
     const [x, y] = WALK[person.to];
@@ -90,7 +90,7 @@ export class Floor {
     const way = Math.min(left, PERSON.speed * seconds);
     const nextX = person.x + (dx / left) * way, nextY = person.y + (dy / left) * way;
     const nears = ([a, b], room) => Math.hypot(nextX - a, nextY - b) < Math.min(room, Math.hypot(person.x - a, person.y - b));
-    if (nears(this.robot.pose, ROBOT_ROOM) || this.things.some((thing) => thing !== person && nears([thing.x, thing.y], 0.5))) {
+    if (this.robots.some(({ pose }) => nears(pose, ROBOT_ROOM)) || this.things.some((thing) => thing !== person && nears([thing.x, thing.y], 0.5))) {
       person.waited += seconds;
       if (person.waited > PERSON.patience) {
         [person.from, person.to, person.waited] = [person.to, person.from, 0];
@@ -104,14 +104,17 @@ export class Floor {
     this.place(person, nextX, nextY);
   }
 
-  /** What the scanner sees: points [x, y] in the robot's frame. Good for `fresh` seconds. */
-  scan(fresh = 0.09) {
-    if (this.age < fresh && this.scanned) return this.scanned;
-    this.age = 0;
-    const [x0, y0, heading] = this.robot.pose;
-    const walls = [...this.walls, ...this.things.flatMap(({ x, y, turn, half }) => (half ? outline(x, y, turn, half) : []))];
+  /** What the scanner of a robot sees: points [x, y] in its own frame. Good for `fresh` seconds. */
+  scan(robot, fresh = 0.09) {
+    const last = this.scans.get(robot);
+    if (last && this.time - last.time < fresh) return last.points;
+    const points = [];
+    this.scans.set(robot, { time: this.time, points });
+    const [x0, y0, heading] = robot.pose;
+    const { length, width } = this.cell.base;
+    const others = this.robots.filter((other) => other !== robot).flatMap(({ pose: [x, y, turn] }) => outline(x, y, turn, [length / 2, width / 2]));
+    const walls = [...this.walls, ...others, ...this.things.flatMap(({ x, y, turn, half }) => (half ? outline(x, y, turn, half) : []))];
     const discs = this.things.filter(({ radius }) => radius);
-    this.scanned = [];
     for (let i = 0; i < SCAN.rays; i++) {
       const angle = (2 * Math.PI * i) / SCAN.rays;
       const dx = Math.cos(heading + angle), dy = Math.sin(heading + angle);
@@ -130,14 +133,14 @@ export class Floor {
       }
       if (nearest === SCAN.range) continue;
       const measured = nearest + SCAN.noise * (Math.random() + Math.random() + Math.random() - 1.5) * 2;
-      this.scanned.push([measured * Math.cos(angle), measured * Math.sin(angle)]);
+      points.push([measured * Math.cos(angle), measured * Math.sin(angle)]);
     }
-    return this.scanned;
+    return points;
   }
 
-  /** How far the nearest thing really is from the middle of the robot. */
-  get nearest() {
-    const [x, y] = this.robot.pose;
+  /** How far the nearest thing really is from the middle of a robot. */
+  nearest(robot) {
+    const [x, y] = robot.pose;
     return Math.min(Infinity, ...this.things.map((thing) => {
       if (thing.radius) return Math.hypot(thing.x - x, thing.y - y) - thing.radius;
       const c = Math.cos(thing.turn), s = Math.sin(thing.turn), dx = x - thing.x, dy = y - thing.y;

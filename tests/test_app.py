@@ -1,4 +1,5 @@
 import asyncio
+import math
 
 import cv2
 import numpy as np
@@ -27,7 +28,7 @@ async def test_plan(client):
     reply = await (await client.post("/api/plan", json=PLAN)).json()
     assert [s["name"] for s in reply["stages"]] == ["approach", "reach", "lift", "fold"] and reply["hold"] in (0, 1)
     response = await client.post("/api/plan", json={
-        "joints": PLAN["joints"], "base": [-0.59, 1.61, 1.58], "hold": reply["hold"], "put": PLAN["put"], "others": [ON_TABLE, {"slot": 11}]})
+        "joints": PLAN["joints"], "base": [-0.69, 1.61, 1.58], "hold": reply["hold"], "put": PLAN["put"], "others": [ON_TABLE, {"slot": 11}]})
     assert [s["name"] for s in (await response.json())["stages"]] == ["carry", "insert", "retreat", "home"]
 
 
@@ -38,7 +39,7 @@ async def test_plan_home(client):
 
 async def test_plan_drive_around_things(client):
     box = [[-1.6 + 0.05 * i, 0.9] for i in range(5)]
-    body = {"joints": PLAN["joints"], "base": [-0.6, 1.62, 1.57], "drive": [-1.52, 0, 3.14]}
+    body = {"joints": PLAN["joints"], "base": [-0.7, 1.62, 1.57], "drive": [-1.52, 0, 3.14]}
     plain = await (await client.post("/api/plan", json=body)).json()
     reply = await (await client.post("/api/plan", json=body | {"seen": box})).json()
     assert plain["things"] == [] and len(reply["things"]) == 1
@@ -47,10 +48,41 @@ async def test_plan_drive_around_things(client):
     assert response.status == 422 and (await response.json())["target"] == "floor"
 
 
+async def test_plan_drive_around_the_other_robot(client):
+    body = {"joints": PLAN["joints"], "base": [-0.7, 1.62, 1.57], "drive": [-0.7, -1.02, -1.57], "robots": [[0, 0, 0]]}
+    # It sees that robot too, which is nothing new.
+    side = [[-0.25, 0.05 * i] for i in range(-4, 5)]
+    reply = await (await client.post("/api/plan", json=body | {"seen": side})).json()
+    assert reply["things"] == []
+    assert min(math.hypot(*p["base"][:2]) for p in reply["stages"][0]["points"]) > 1.16
+    response = await client.post("/api/plan", json=body | {"robots": [[-0.7, -0.9, 0]]})
+    assert response.status == 422 and (await response.json())["target"] == "floor"
+    for bad in (3, [[0, 0]], [[0, 0, 0]] * 5):
+        assert (await client.post("/api/plan", json=body | {"robots": bad})).status == 400
+
+
+async def test_plan_drive_corrects_where_the_robot_is(client):
+    from test_floor import scan
+    real, believed = [-3.3, 1.5, 3.1], [-3.2, 1.62, 3.0]
+    seen = scan(real, error=[b - a for a, b in zip(real, believed)])
+    body = {"joints": PLAN["joints"], "base": believed, "drive": [-4.92, 0.5, 3.14], "seen": seen}
+    assert (await (await client.post("/api/plan", json=body)).json())["base"] == believed
+    reply = await (await client.post("/api/plan", json=body | {"locate": True})).json()
+    assert reply["base"] == pytest.approx(real, abs=0.03) and reply["stages"][0]["points"][0]["base"] == pytest.approx(reply["base"], abs=1e-4)
+
+
+async def test_sort_for_two_robots(client):
+    books = [{"id": i + 1, "slot": (i * 37) % 240} for i in range(237)] + [{"id": 238, "slot": None, "robot": 1}]
+    moves = (await (await client.post("/api/sort", json={"books": books, "at": ["left", None]})).json())["moves"]
+    assert {move["robot"] for move in moves} == {0, 1}
+    for bad in ({"at": ["left"]}, {"at": []}, {"at": ["attic", None]}):
+        assert (await client.post("/api/sort", json={"books": books} | bad)).status == 400
+
+
 async def test_plan_drive(client):
-    response = await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-1, 0, 2], "drive": [-0.6, 1.62, 1.57]})
+    response = await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-1, 0, 2], "drive": [-0.7, 1.62, 1.57]})
     (stage,) = (await response.json())["stages"]
-    assert stage["name"] == "drive" and stage["points"][-1]["base"][:2] == pytest.approx([-0.6, 1.62], abs=0.003)
+    assert stage["name"] == "drive" and stage["points"][-1]["base"][:2] == pytest.approx([-0.7, 1.62], abs=0.003)
 
 
 async def test_base_view_without_tags(client):
@@ -63,7 +95,7 @@ async def test_base_view_without_tags(client):
     ({"joints": [0] * 5}, 400), ({"joints": None}, 400), ({"take": None}, 400), ({"take": {"position": ["a", 0, 0]}}, 400),
     ({"take": {"position": [float("nan"), 0, 0]}}, 400), ({"take": {"position": [1, 0, 0], "yaw": "x"}}, 400),
     ({"others": [[1]]}, 400), ({"others": 3}, 400), ({"base": [0, 0]}, 400), ({"drive": [0, 0]}, 400), ({"drive": [0, 0, 0], "seen": 3}, 400), ({"drive": [0, 0, 0], "seen": [[1]]}, 400), ({"drive": None}, 400), ({"hold": 2}, 400), ({"scan": "attic"}, 400), ({"scan": "left"}, 422), ({"hold": True}, 400),
-    ({"base": [-2.12, 0, 3.14]}, 422), ({"put": {"slot": 90}}, 400), ({"put": {"slot": "1"}}, 400),
+    ({"base": [-3.12, 0.5, 3.14]}, 422), ({"put": {"slot": 240}}, 400), ({"put": {"slot": "1"}}, 400),
     ({"put": {"spot": -1}}, 400), ({"put": {"spot": 1, "thickness": 0.06}}, 400), ({"take": ON_TABLE | {"flat": "any"}}, 400), ({"take": {"position": [3, 0, 0.705]}}, 422),
 ])
 async def test_bad_plans(client, change, status):
@@ -146,10 +178,10 @@ async def test_detect(client):
 
 
 async def test_scan(client):
-    stages = (await (await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-0.6, 1.62, 1.5708], "scan": "left"})).json())["stages"]
+    stages = (await (await client.post("/api/plan", json={"joints": PLAN["joints"], "base": [-0.7, 1.62, 1.5708], "scan": "left"})).json())["stages"]
     assert [s["name"] for s in stages] == ["look"] * 5 + ["home"]
     picture = cv2.imencode(".png", np.full((720, 960), 128, np.uint8))[1].tobytes()
-    query = {"view": "wrist", "joints": ",".join(map(str, stages[0]["points"][-1]["q"])), "base": "-0.6,1.62,1.5708"}
+    query = {"view": "wrist", "joints": ",".join(map(str, stages[0]["points"][-1]["q"])), "base": "-0.7,1.62,1.5708"}
     response = await client.post("/api/detect", params=query, data=picture, headers={"Content-Type": "image/png"})
     assert await response.json() == {"detections": [], "slots": list(range(24, 30))}
     for bad in ({"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
@@ -165,9 +197,9 @@ async def test_sort(client):
     status, reply = await post(books=books, rack="left")
     assert status == 200 and {move["id"] for move in reply["moves"]} <= {1, 2} and reply["moves"]
     assert (await post(books=[]))[1] == {"moves": []}
-    full = [{"id": i, "slot": i - 1} for i in range(1, 91)]
-    assert await post(books=full, at="left") == (200, {"moves": (await post(books=full))[1]["moves"]})
-    assert (await post(books=[{"id": 1, "slot": None}], rack="back"))[1]["moves"] == [{"id": 1, "slot": 89}]
+    full = [{"id": i, "slot": i - 1} for i in range(1, 241)]
+    assert await post(books=full, at="far left") == (200, {"moves": (await post(books=full))[1]["moves"]})
+    assert (await post(books=[{"id": 1, "slot": None}], rack="back left"))[1]["moves"] == [{"id": 1, "slot": 89, "robot": 0}]
     assert (await post(books=[{"id": i, "slot": i} for i in range(18, 30)] + [{"id": i, "slot": i} for i in range(18)] + [{"id": 99, "slot": None}], rack="left"))[0] == 422
-    for bad in ({}, {"books": [{"id": 1}]}, {"books": [{"id": 1, "slot": 90}]}, {"books": [books[0], books[0]]}, {"books": [{"id": i, "slot": None} for i in range(5)]}, {"books": books, "at": "table"}, {"books": books, "rack": "attic"}):
+    for bad in ({}, {"books": [{"id": 1}]}, {"books": [{"id": 1, "slot": 240}]}, {"books": [books[0], books[0]]}, {"books": [{"id": i, "slot": None} for i in range(5)]}, {"books": books, "at": "table"}, {"books": books, "rack": "attic"}):
         assert (await post(**bad))[0] == 400

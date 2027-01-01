@@ -78,6 +78,12 @@ class Box:
         box.low, box.high = self.low, self.high
         return box
 
+    def bounds(self):
+        """The lowest and highest x, y and z of any corner, one after the other."""
+        corners = np.vstack([np.where(pick, self.high[:, :, 0], self.low[:, :, 0]) for pick in np.ndindex(2, 2, 2)])
+        placed = corners @ self.axes + self.origin[:, 0]
+        return np.concatenate([placed.min(axis=0), placed.max(axis=0)])
+
     def hit_by(self, points, margin=0.0):
         """Whether any of the points (3 x n) is inside."""
         local = self.axes @ (points - self.origin)

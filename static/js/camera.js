@@ -9,20 +9,22 @@ const SRGB = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
   return 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
 });
 
-/** The camera above the table, the one on the gripper, which sees the spine in front of it, and the one on the base. */
-export async function createCameras({ renderer, scene }, tool, base, canvases) {
+/** For each robot the camera above the table, which they share, the one on its gripper, which sees the spine in front of it, and the one on its base. */
+export async function createCameras({ renderer, scene }, robots, canvases) {
   const { views } = await (await fetch('/static/assets/camera.json')).json();
-  return {
-    table: new TagCamera('table', renderer, scene, scene, canvases.table, views.table),
-    wrist: new TagCamera('wrist', renderer, scene, tool, canvases.wrist, views.wrist),
+  const table = new TagCamera('table', renderer, scene, scene, canvases.table, views.table);
+  return robots.map(({ tcp, base }) => ({
+    table,
+    wrist: new TagCamera('wrist', renderer, scene, tcp, canvases.wrist, views.wrist),
     base: new TagCamera('base', renderer, scene, base, canvases.base, views.base),
-  };
+  }));
 }
 
 class TagCamera {
   constructor(view, renderer, scene, mount, canvas, settings) {
     const { width, height } = settings;
     Object.assign(this, { view, renderer, scene, canvas, width, height });
+    this.shown = true;     // whether its picture is the one on the canvas, which several cameras may share
     this.detections = [];
     this.slots = [];       // places in the racks that are in the picture of the gripper's camera
     this.query = () => ({});  // what else the server should know about a picture
@@ -110,6 +112,7 @@ class TagCamera {
   }
 
   draw() {
+    if (!this.shown) return;
     const context = this.canvas.getContext('2d');
     const scale = this.canvas.width / this.width;
     context.drawImage(this.picture, 0, 0, this.canvas.width, this.canvas.height);

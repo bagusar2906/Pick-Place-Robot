@@ -9,7 +9,7 @@ from server.ask import NotUnderstood, ask, check, claude, describe, understand
 
 TITLES = ["Atlas", "Chess", "Physics", "Birds", "Law", "Atlas II", "Chess II", "Physics II", "Birds II", "Chess III"]
 COLORS = ["red", "blue", "dark red", "green", "red"]
-PLACES = ["table", "left", "right", "back", "table", "left", "right", "back", "left", "right"]
+PLACES = ["table", "left", "right", "back left", "table", "left", "right", "back left", "left", "right"]
 BOOKS = [{"id": i + 1, "title": t, "color": COLORS[i % 5], "place": p} for i, (t, p) in enumerate(zip(TITLES, PLACES))]
 
 
@@ -26,8 +26,13 @@ def move(to, *books):
     ("bring me all the chess books", [move("table", 2, 7, 10)]),
     ("bring the chess and physics books", [move("table", 2, 3)]),
     ("put the bird book back", [move("racks", 4)]),
-    ("take the atlas to the back rack", [move("back", 1)]),
-    ("put law in the back bookcase", [move("back", 5)]),
+    ("take the atlas to the back left rack", [move("back left", 1)]),
+    ("put law in the far left bookcase", [move("far left", 5)]),
+    ("sort the far right rack by colour", [{"do": "sort", "to": "far right", "by": "color"}]),
+    ("go to the far back right rack", [{"do": "drive", "to": "far back right"}]),
+    ("put chess 2 in the far back left rack", [move("far back left", 7)]),
+    ("go to the far left rack", [{"do": "drive", "to": "far left"}]),
+    ("put law in the back left bookcase", [move("back left", 5)]),
     ("bring me book 7", [move("table", 7)]),
     ("get BOOK-008", [move("table", 8)]),
     ("clear the table", [move("racks", 1, 5)]),
@@ -37,17 +42,17 @@ def move(to, *books):
     ("bring me a dark red book", [move("table", 3)]),
     ("bring me the red books", [move("table", 6, 10)]),
     ("bring me two books from the right rack", [move("table", 3, 7)]),
-    ("move all books from the left rack to the back rack", [move("back", 2, 6, 9)]),
+    ("move all books from the left rack to the back left rack", [move("back left", 2, 6, 9)]),
     ("bring me the chess book and put the atlas away", [move("table", 2), move("racks", 1)]),
-    ("bring me chess, then put it in the back rack", [move("table", 2), move("back", 2)]),
+    ("bring me chess, then put it in the back left rack", [move("table", 2), move("back left", 2)]),
     ("put law away, then clear the table", [move("racks", 5), move("racks", 1)]),
     ("go to the left rack", [{"do": "drive", "to": "left"}]),
     ("sort the left rack", [{"do": "sort", "to": "left", "by": "title"}]),
-    ("please sort all the books in the back bookcase by colour", [{"do": "sort", "to": "back", "by": "color"}]),
+    ("please sort all the books in the back left bookcase by colour", [{"do": "sort", "to": "back left", "by": "color"}]),
     ("sort the shelves alphabetically, then bring me chess", [{"do": "sort", "to": "racks", "by": "title"}, move("table", 2)]),
     ("take stock", [{"do": "check", "to": "racks"}]),
     ("please do a stocktaking of the left rack", [{"do": "check", "to": "left"}]),
-    ("check the back shelf and bring me chess", [{"do": "check", "to": "back"}, move("table", 2)]),
+    ("check the back left shelf and bring me chess", [{"do": "check", "to": "back left"}, move("table", 2)]),
     ("count the books in all the racks", [{"do": "check", "to": "racks"}]),
     ("drive back to the table", [{"do": "drive", "to": "table"}]),
 ])
@@ -122,7 +127,7 @@ async def test_claude_reads_other_requests(page):
     (headers, body), = page.asked
     assert body["model"] == "claude-opus-5-6" and body["fallbacks"] == "default" and "server-side-fallback" in headers["anthropic-beta"]
     assert body["output_config"]["effort"] == "low" and body["output_config"]["format"]["type"] == "json_schema"
-    assert "4 | Birds | green | back" in body["messages"][0]["content"]
+    assert "4 | Birds | green | back left" in body["messages"][0]["content"]
 
 
 @pytest.mark.parametrize("answer, stop, message", [
@@ -162,3 +167,8 @@ async def test_without_credentials(monkeypatch, tmp_path, broken):
 ])
 async def test_rejects_bad_input(page, body):
     assert (await page.post("/api/ask", json=body)).status == 400
+
+@pytest.mark.parametrize("text", ["put the atlas in the back rack", "go to the far back rack"])
+def test_asks_which_back_rack(text):
+    with pytest.raises(NotUnderstood, match="Which one.*far back right"):
+        understand(text, BOOKS)

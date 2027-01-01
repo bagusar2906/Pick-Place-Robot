@@ -44,6 +44,15 @@ export async function loadCell() {
     return { name, x: x - Math.cos(turn) * rack.parking, y: y - Math.sin(turn) * rack.parking, turn };
   })];
 
+  /** Where each robot goes when it is in the way of the other one. */
+  cell.waiting = cell.waiting.map(([x, y, angle]) => ({ x, y, turn: radians(angle) }));
+
+  /** Whether two robots cannot be at both of these parking places at once, as their arms might touch. */
+  cell.areClose = (one, other) => {
+    const [a, b] = [one, other].map((name) => cell.parking.find((at) => at.name === name));
+    return Math.hypot(a.x - b.x, a.y - b.y) < 2 * cell.base.folded_radius + 0.03;
+  };
+
   /** Places on the robot's tray, in the frame of its base. */
   const { tray, base } = cell;
   cell.traySlots = tray.slots.map((x) => ({ x, y: 0, z: tray.top + book.height / 2, turn: radians(tray.angle) }));
@@ -132,10 +141,10 @@ export function makeTable({ x: [x0, x1], y: [y0, y1], top, thickness }) {
   return model;
 }
 
-/** The wheeled base and the column that the arm stands on. Returns { model, wheels: [left, right] }. */
-export function makeBase({ height, column }, { length, width, top, wheel }) {
+/** The wheeled base and the column that the arm stands on, with the robot's `number` if it has one. Returns { model, wheels: [left, right] }. */
+export function makeBase({ height, column }, { length, width, top, wheel }, number, color) {
   const steel = new THREE.MeshStandardMaterial({ color: 0x59616d, roughness: 0.5, metalness: 0.3 });
-  const shell = new THREE.MeshStandardMaterial({ color: 0xe2e6ec, roughness: 0.45 });
+  const shell = new THREE.MeshStandardMaterial({ color, roughness: 0.45 });
   const rubber = new THREE.MeshStandardMaterial({ color: 0x1d2026, roughness: 0.85 });
   const light = new THREE.MeshStandardMaterial({ color: 0x35c2ff, emissive: 0x1598d8 });
   const tread = 0.045, low = 0.035;
@@ -154,6 +163,14 @@ export function makeBase({ height, column }, { length, width, top, wheel }) {
     model.add(turning);
     return turning;
   });
+  if (number) {  // on top, in front of the arm
+    const canvas = new OffscreenCanvas(128, 128), context = canvas.getContext('2d');
+    context.fillStyle = `#${color.toString(16).padStart(6, '0')}`;
+    context.fillRect(0, 0, 128, 128);
+    Object.assign(context, { fillStyle: '#1d2026', textAlign: 'center', textBaseline: 'middle', font: '700 104px "Segoe UI", system-ui, sans-serif' });
+    context.fillText(number, 64, 70);
+    model.add(new THREE.Mesh(labelGeometry(0.13, 0.13, [length / 2 - 0.08, 0, top + 0.001], [0, -1, 0], [1, 0, 0]), printed(canvas)));
+  }
   for (const x of [-1, 1]) for (const y of [-1, 1]) {  // castors, which only follow
     const ball = shadows(new THREE.Mesh(new THREE.SphereGeometry(0.022, 16, 12), rubber));
     ball.position.set(x * (length / 2 - 0.04), y * (width / 2 - tread - 0.05), 0.022);
@@ -171,8 +188,8 @@ export function makeTray({ trayBoxes }) {
 }
 
 /** The outline of the base, to draw on the floor where the robot thinks it is. */
-export function makeOutline({ length, width }) {
-  const paint = new THREE.MeshBasicMaterial({ color: 0x35c2ff });
+export function makeOutline({ length, width }, color) {
+  const paint = new THREE.MeshBasicMaterial({ color });
   const model = new THREE.Group();
   const a = length + 0.12, b = width + 0.12;
   for (const side of [-1, 1]) {
@@ -252,7 +269,7 @@ const covers = new Map();  // colour -> material
 const paper = new THREE.MeshStandardMaterial({ color: 0xf3ead8, roughness: 0.9 });
 
 /** A hardback whose spine faces -x and its front cover -y, with tags on spine, top edge and covers. */
-export async function makeBook({ length, height, cover_tag: coverTag }, { id, title, color, thickness }) {
+export async function makeBook({ length, height, cover_tag: coverTag, most }, { id, title, color, thickness }) {
   if (!covers.has(color)) covers.set(color, new THREE.MeshStandardMaterial({ color, roughness: 0.6 }));
   const board = 0.003, lip = 0.004;
   const part = (size, centre) => new THREE.BoxGeometry(...size).translate(...centre);
@@ -266,8 +283,8 @@ export async function makeBook({ length, height, cover_tag: coverTag }, { id, ti
   const canvas = new OffscreenCanvas(2 * size, 2 * size);
   const context = canvas.getContext('2d');
   await drawTag(context, id, 0, 0, size / 7.5);
-  await drawTag(context, 100 + id, size, 0, size / 7.5);
-  await drawTag(context, 200 + id, 0, size, size / 7.5);
+  await drawTag(context, most + id, size, 0, size / 7.5);
+  await drawTag(context, 2 * most + id, 0, size, size / 7.5);
   context.fillStyle = `#${color.toString(16).padStart(6, '0')}`;
   context.fillRect(size, size, size, size);
   context.translate(1.5 * size, 1.5 * size);

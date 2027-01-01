@@ -18,15 +18,16 @@ from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .ask import RACK_NAMES, NotUnderstood, ask, claude
 from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
-from .floor import find_things
+from .floor import find_base, find_things, moved
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
-from .sort import NoRoom, sort_moves
+from .sort import NoRoom, Tray, share_moves
 from .vision import Vision
 
 STATIC = ROBOT_FILE.parents[2]
 POSE_TIMEOUT = 2.0
 MOST_SEEN = 1000  # points from the scanner
+MOST_ROBOTS = 4
 log = logging.getLogger("server")
 
 # Windows can map these to text/plain in its registry, and browsers then refuse to run them.
@@ -86,7 +87,7 @@ def read_place(value, name):
 
 async def plan(request):
     """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put"),
-    driving to a base pose ("drive") around what the scanner has "seen" on the floor, looking along the shelves of a rack ("scan"), or without any of those folding the arm."""
+    driving to a base pose ("drive") around what the scanner has "seen" on the floor and the other "robots", looking along the shelves of a rack ("scan"), or without any of those folding the arm."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
@@ -99,6 +100,10 @@ async def plan(request):
         if not isinstance(seen, list) or len(seen) > MOST_SEEN:
             raise ValueError(f"seen must be a list of at most {MOST_SEEN} points")
         seen = [numbers(point, 2, "each point seen") for point in seen]
+        robots = body.get("robots", [])
+        if not isinstance(robots, list) or len(robots) > MOST_ROBOTS:
+            raise ValueError(f"robots must be a list of at most {MOST_ROBOTS} base poses")
+        robots = [numbers(robot, 3, "each of the robots") for robot in robots]
         rack = body.get("scan")
         if rack is not None and rack not in RACK_NAMES:
             raise ValueError(f"scan must be one of {', '.join(RACK_NAMES)}")
@@ -112,12 +117,14 @@ async def plan(request):
     except ValueError as e:
         return error(400, str(e))
 
-    things = find_things(seen) if goal else []
+    if goal and body.get("locate") is True and (found := find_base(seen, base, robots)):
+        seen, base = moved(seen, base, found), found
+    things = find_things(seen, robots) if goal else []
 
     def work():
         planner = Planner(request.app[ROBOT], others, base)
         if goal:
-            return planner.drive_to(joints, goal, things), put, None
+            return planner.drive_to(joints, goal, things, robots), put, None
         if rack:
             return planner.scan(joints, rack), put, None
         if take:
@@ -130,20 +137,20 @@ async def plan(request):
         log.info("No plan: %s", e)
         return web.json_response({"error": str(e), "target": e.target, "things": things}, status=422)
     log.info("Planned %s", ", ".join(f"{s['name']} {s['points'][-1]['t']:.1f}s" for s in stages))
-    return web.json_response({"stages": stages, "flat": put and put.flat, "hold": holding, "things": things})
+    return web.json_response({"stages": stages, "flat": put and put.flat, "hold": holding, "things": things, "base": list(base)})
 
 
 async def detect(request):
     """Finds the tags in an image from the camera named in ?view=, sent as the request body.
 
-    The view "base" sees the racks and the table, and also tells where the robot is. For the view "wrist" the query may
+    The view "base" sees the racks and the table, and also tells where the robot is, if possible as seen from the one named in ?at=. For the view "wrist" the query may
     have the arm's "joints" and the "base" pose, separated by commas. Then the answer tells in which slots the books are."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
         image, view = await request.read(), request.query.get("view", "table")
         if view == "base":
-            found, location = await asyncio.to_thread(request.app[VISION].find_base, image)
+            found, location = await asyncio.to_thread(request.app[VISION].find_base, image, request.query.get("at"))
             return web.json_response({"detections": found, "location": location})
         if view == "wrist" and "joints" in request.query:
             joints, base = (numbers([float(v) for v in request.query.get(key, "").split(",")], count, key) for key, count in (("joints", 6), ("base", 3)))
@@ -185,29 +192,34 @@ async def wish(request):
 
 async def sort(request):
     """Plans sorting a rack, or all of them, see sort.py. "books" are all books in the racks
-    and on the tray, as they should stand. Those on the tray have the slot null, and so has a move to there. "at" is the rack where the robot is."""
+    and on the trays, as they should stand. Those on a tray have the slot null, and so has a move to there. "at" is the rack where
+    the robot is, or a list of those for several robots. Then a book on a tray has the number of its "robot", from 0, and so has each move."""
     try:
         body = await read_json(request)
         rack, at, books = body.get("rack"), body.get("at"), body.get("books")
-        if any(name is not None and name not in RACK_NAMES for name in (rack, at)):
+        at = at if isinstance(at, list) else [at]
+        if not 0 < len(at) <= MOST_ROBOTS or any(name is not None and name not in RACK_NAMES for name in (rack, *at)):
             raise ValueError(f"rack and at must be one of {', '.join(RACK_NAMES)}")
         if not isinstance(books, list) or any(
                 not isinstance(book, dict) or type(book.get("id")) is not int or "slot" not in book
                 or book["slot"] is not None and (type(book["slot"]) is not int or not 0 <= book["slot"] < len(SLOTS)) for book in books):
             raise ValueError(f'each of the books must have an "id" and a "slot" from 0 to {len(SLOTS) - 1}, or null')
-        books = [(book["id"], book["slot"]) for book in books]
-        slots = [slot for _, slot in books if slot is not None]
+        if any(type(book.get("robot", 0)) is not int or not 0 <= book.get("robot", 0) < len(at) for book in books):
+            raise ValueError(f"robot must be a whole number below {len(at)}")
+        books = [(book["id"], Tray(book.get("robot", 0)) if book["slot"] is None else book["slot"]) for book in books]
+        slots = [slot for _, slot in books if not isinstance(slot, Tray)]
         if len({book for book, _ in books}) < len(books) or len(set(slots)) < len(slots):
             raise ValueError("no two books may have the same id or slot")
-        if len(books) - len(slots) > len(TRAY_SLOTS):
+        if any(sum(slot == Tray(robot) for _, slot in books) > len(TRAY_SLOTS) for robot in range(len(at))):
             raise ValueError(f"the tray holds {len(TRAY_SLOTS)} books")
     except ValueError as e:
         return error(400, str(e))
     try:
-        moves = sort_moves(books, rack, at)
+        moves = share_moves(books, rack, at)
     except NoRoom as e:
         return error(422, str(e))
-    return web.json_response({"moves": [{"id": book, "slot": slot} for book, slot in moves]})
+    return web.json_response({"moves": [
+        {"id": book, "slot": None if isinstance(slot, Tray) else slot, "robot": robot} for book, slot, robot in moves]})
 
 
 # --- messaging demo -------------------------------------------------------------------

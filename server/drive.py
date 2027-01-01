@@ -7,13 +7,14 @@ import math
 
 import numpy as np
 
-from .cell import CELL, RACKS, TABLE
+from .cell import CELL, PARKING, RACKS, TABLE
 
 BASE = CELL["base"]
 SAMPLE_PERIOD = 0.05  # time between path points (s)
 # Around the table only the base counts, as the folded arm and its book pass above it. Racks are higher.
 TABLE_ROOM = math.hypot(BASE["length"], BASE["width"]) / 2 + 0.05
 RACK_ROOM = BASE["folded_radius"] + 0.03
+ROBOT_ROOM = 2 * BASE["folded_radius"] + 0.03  # between the middles of two robots, whichever way their arms point
 
 
 class Obstacle:
@@ -63,6 +64,16 @@ class RoundedObstacle(Obstacle):
 
     def blocks(self, a, b):
         return super().blocks(a, b) and self.distances(a, b).min() < self.room
+
+
+def robot_at(base):
+    """What the middle of the base has to stay out of because another robot stands at `base`."""
+    return RoundedObstacle(base[:2], 0, (0, 0), ROBOT_ROOM)
+
+
+def are_close(one, other):
+    """Whether two robots cannot be at both of these parking places at once, as their arms might touch."""
+    return math.dist(PARKING[one][:2], PARKING[other][:2]) < ROBOT_ROOM
 
 
 def _obstacles():
