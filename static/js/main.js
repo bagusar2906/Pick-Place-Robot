@@ -278,15 +278,15 @@ async function main() {
   }
 
   /** Free slots, best first: the emptiest rack, then the shelves and places that are easiest to see. */
-  function freeSlots() {
+  function freeSlots(only = $('rack').value) {
     const filled = (rack) => [...shelved.keys()].filter((i) => cell.slots[i].rack === rack).length;
     const cost = ({ rack, shelf, place: at }) => filled(rack) * 100 + SHELF_ORDER.indexOf(shelf) * 10 + PLACE_ORDER.indexOf(at);
     return cell.slots.map((slot, i) => ({ ...slot, i }))
-      .filter((slot) => !shelved.has(slot.i) && (!$('rack').value || slot.rack === $('rack').value))
+      .filter((slot) => !shelved.has(slot.i) && (!only || slot.rack === only))
       .sort((a, b) => cost(a) - cost(b));
   }
 
-  const fullMessage = () => ($('rack').value ? `The ${$('rack').value} rack is full.` : 'The racks are full.');
+  const fullMessage = (only = $('rack').value) => (only ? `The ${only} rack is full.` : 'The racks are full.');
 
   const distance = ({ x, y }, { position }) => Math.hypot(position[0] - x, position[1] - y);
 
@@ -386,12 +386,12 @@ async function main() {
   const isDone = (book) => book?.on_table && Boolean(book.flat) === isPiling();
 
   /**
-   * Takes book `id` to the racks or to the table, in up to two moves: only a standing book fits in a rack,
+   * Takes book `id` to the racks (or the one named `only`) or to the table, in up to two moves: only a standing book fits in a rack,
    * and only a standing one can be laid down. Resolves to where it is now, or null if stopped.
    */
-  async function move(id, toRack, current) {
+  async function move(id, toRack, current, only = $('rack').value) {
     const name = nameOf(id);
-    if (toRack && !freeSlots().length) throw new Error(fullMessage());
+    if (toRack && !freeSlots(only).length) throw new Error(fullMessage(only));
     for (let moves = 0; moves < 3; moves++) {
       const seen = await survey(current);
       if (current.stopped) return null;
@@ -408,13 +408,13 @@ async function main() {
       if (slot === undefined && book.flat) {
         [targets, toPut, where] = [standingPlaces(book.on_pile ? seen : others, toRack), place, () => `Standing ${name} up.`];
       } else if (toRack) {
-        [targets, toPut, where] = [freeSlots(), ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
+        [targets, toPut, where] = [freeSlots(only), ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
       } else if (slot === undefined) {
         [targets, toPut, where] = [lyingPlaces(others, thicknessOf(id)), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
       } else {
         [targets, toPut, where] = [standingPlaces(others, isPiling()), place, () => `Taking ${name} to the table.`];
       }
-      if (!targets.length) throw new Error(toRack && !book?.flat ? fullMessage() : 'There is no free place on the table.');
+      if (!targets.length) throw new Error(toRack && !book?.flat ? fullMessage(only) : 'There is no free place on the table.');
       const target = await carry(id, take, targets, toPut, where, others, current);
       if (!target) return null;
       if (target.i !== undefined) return describe(target);
@@ -440,50 +440,92 @@ async function main() {
     }
   }
 
-  /** Takes every book on the table to the racks. Books the arm cannot move are skipped and reported. */
-  const fillRacks = () => run(async (current) => {
+  /**
+   * Takes the books `ids` to the racks or to the table. Resolves to how many it moved, or null if stopped.
+   * Books the arm cannot move, or that the camera does not see, are skipped and reported at the end.
+   */
+  async function moveAll(ids, toRack, current, only) {
+    const left = new Set(ids), skipped = new Map();
     let moved = 0;
-    const skipped = new Map();
-    while (!current.stopped) {
+    while (left.size > skipped.size) {
       const seen = await survey(current);
       if (current.stopped) return null;
-      const next = sim.books.find(({ id }) => !skipped.has(id) && seen.some((d) => d.id === id && d.on_table));
-      if (!next) break;
+      // Those in a pile can be seen once what is on them is gone.
+      const id = [...left].find((one) => !skipped.has(one)
+        && (slotWith(one) !== undefined || seen.some((d) => d.id === one && d.on_table)));
+      if (id === undefined) break;
       try {
-        if (!await move(next.id, true, current)) continue;
+        if (await move(id, toRack, current, only) === null) return null;
+        left.delete(id);
         moved += 1;
         skipped.clear();  // the book that moved may have been in the way
       } catch (e) {
-        if (!e.noMotion) throw e;
-        skipped.set(next.id, `${next.name}: ${e.message}`);
+        if (!e.noMotion) throw new Error(moved ? `Moved ${moved}. ${e.message}` : e.message);
+        skipped.set(id, `${nameOf(id)}: ${e.message}`);
       }
     }
+    const unseen = [...left].filter((id) => !skipped.has(id)).map(nameOf);
+    if (unseen.length) skipped.set(null, `The camera does not see ${unseen.join(' or ')}. It may be under another book.`);
     if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
-    const missing = sim.books.filter(({ id }) => slotWith(id) === undefined && !cameras.table.detections.some((d) => d.id === id));
-    if (missing.length) throw new Error(`Moved ${moved}. The camera does not see ${missing.map((b) => b.name).join(' or ')}.`);
+    return moved;
+  }
+
+  const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
+
+  /** Takes every book on the table to the racks. */
+  const fillRacks = () => run(async (current) => {
+    await survey(current);
+    const moved = await moveAll(sim.books.map(({ id }) => id).filter((id) => slotWith(id) === undefined), true, current);
     const full = shelved.size === cell.slots.length ? ' The racks are full.' : '';
-    return moved ? `Done. Moved ${moved} ${moved === 1 ? 'book' : 'books'} to the racks.${full}` : `No book is on the table.${full}`;
+    return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on the table.${full}`;
   });
 
   /** Fetches a few books from anywhere in the racks. */
   const fetchBooks = () => run(async (current) => {
-    const left = [...shelved.values()];
+    const left = [...shelved.values()], ids = [];
+    while (ids.length < FETCH && left.length) ids.push(...left.splice(Math.floor(Math.random() * left.length), 1));
+    return `Done. Moved ${count(await moveAll(ids, false, current))} to the table.`;
+  });
+
+  const rackOf = (id) => cell.slots[slotWith(id)]?.rack ?? 'table';
+
+  /** Has the server turn a request in plain words into actions, and carries them out. */
+  const fulfil = (text) => run(async (current) => {
+    setStatus('Thinking…');
+    await survey(current);
+    const response = await fetch('/api/ask', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, books: sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: rackOf(id) })) }),
+    }).catch(() => { throw new Error('The server is not answering. Is it still running?'); });
+    const { actions, reply, error } = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(error ?? `The server failed (${response.status}).`);
+    $('said').textContent = reply;
     let moved = 0;
-    while (moved < FETCH && left.length) {
-      const [id] = left.splice(Math.floor(Math.random() * left.length), 1);
-      try {
-        if (!await move(id, false, current)) return null;
-        moved += 1;
-      } catch (e) {
-        throw new Error(`Moved ${moved}. ${nameOf(id)}: ${e.message}`);
+    for (const { do: what, books, to } of actions) {
+      if (current.stopped) return null;
+      if (what === 'drive') {
+        const seen = await look(cameras.table);
+        if (!isHome() && !await goHome(seen, current)) return null;
+        if (!await park(to, seen, current)) return null;
+      } else {
+        const elsewhere = books.filter((id) => (to === 'racks' ? rackOf(id) === 'table' : rackOf(id) !== to));
+        moved += await moveAll(elsewhere, to !== 'table', current, to === 'racks' ? '' : to);
       }
     }
-    return `Done. Moved ${moved} books to the table.`;
+    if (moved) return `Done. Moved ${count(moved)}.`;
+    return actions.some((action) => action.do === 'drive') ? 'Done.' : actions.length ? 'Already there.' : 'Ready.';
   });
 
   for (const { name } of cell.rack.sides) $('rack').append(new Option(`${name} rack`, name));
   $('to-racks').addEventListener('click', fillRacks);
   $('to-table').addEventListener('click', fetchBooks);
+  $('ask').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = $('wish').value.trim();
+    if (!text || busy()) return;
+    $('said').textContent = '';
+    fulfil(text);
+  });
   $('stop').addEventListener('click', () => {
     if (job) job.stopped = true;
     sim.stop();
@@ -587,7 +629,7 @@ async function main() {
     const locked = busy();
     $('moves').hidden = locked;
     $('stop').hidden = !locked;
-    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode']) $(id).disabled = locked;
+    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send']) $(id).disabled = locked;
     for (const button of driveButtons) button.disabled = locked;
     $('gripper').textContent = sim.held && sim.sucking ? 'Let go' : sim.gripperClosed ? 'Open gripper' : 'Close gripper';
     const [x, y, heading] = sim.belief;

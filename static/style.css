@@ -42,6 +42,8 @@ button:disabled, input:disabled, select:disabled { opacity: .5; cursor: default;
 .row { display: flex; gap: 8px; margin-top: 8px; }
 .row > button { flex: 1; padding-inline: 6px; }
 [hidden] { display: none !important; }
+.ask { display: flex; gap: 8px; margin-bottom: 6px; }
+.ask input { flex: 1; min-width: 0; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); }
 #where { margin: 10px 0; font-variant-numeric: tabular-nums; }
 #stop { margin-top: 8px; }
 .choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--muted); }
@@ -68,3 +70,4 @@ input { accent-color: var(--accent); }
   body { grid-template-columns: 1fr; grid-template-rows: 48dvh minmax(0, 1fr); }
   aside { border-left: 0; border-top: 1px solid var(--line); }
 }
+#said:empty { display: none; }

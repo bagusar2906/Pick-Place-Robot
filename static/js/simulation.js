@@ -16,13 +16,17 @@ const SUBJECTS = [
   'Oceans', 'Painting', 'Algebra', 'Birds', 'Bridges', 'Trains', 'Stars', 'Law', 'Rivers', 'Fables',
   'Optics', 'Maps', 'Ceramics', 'Logic', 'Weather', 'Insects', 'Sailing', 'Theatre', 'Geology', 'Bread',
 ];
-const COLORS = [0xb23a48, 0x2a6f97, 0x3c7a4e, 0x7b4b94, 0xc9762b, 0x27364f, 0x8c2f39, 0x4f7d7a, 0xa98528, 0x5a4a78, 0x6b7f3a];
+const COLORS = [
+  ['red', 0xb23a48], ['blue', 0x2a6f97], ['green', 0x3c7a4e], ['purple', 0x7b4b94], ['orange', 0xc9762b], ['navy', 0x27364f],
+  ['dark red', 0x8c2f39], ['teal', 0x4f7d7a], ['gold', 0xa98528], ['violet', 0x5a4a78], ['olive', 0x6b7f3a],
+];
 
 /** As many books as the racks can hold. The first of them start on the table. */
 const makeBooks = (count, { thicknesses }) => Array.from({ length: count }, (_, i) => {
   const volume = Math.floor(i / SUBJECTS.length);
+  const [colorName, color] = COLORS[i % COLORS.length];
   return {
-    id: i + 1, title: SUBJECTS[i % SUBJECTS.length] + ['', ' II', ' III', ' IV'][volume], color: COLORS[i % COLORS.length],
+    id: i + 1, title: SUBJECTS[i % SUBJECTS.length] + ['', ' II', ' III', ' IV'][volume], colorName, color,
     thickness: thicknesses[i % thicknesses.length], start: ON_TABLE[i],
   };
 });

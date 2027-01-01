@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
+from .ask import RACK_NAMES, NotUnderstood, ask, claude
 from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, Place
 from .kinematics import ROBOT_FILE, Robot
 from .planner import Planner, PlanningError
@@ -30,6 +31,7 @@ for extension, mime in {".js": "text/javascript", ".mjs": "text/javascript", ".g
 
 VISION = web.AppKey("vision", Vision)
 ROBOT = web.AppKey("robot", Robot)
+CLAUDE = web.AppKey("claude", object)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
 
@@ -133,6 +135,33 @@ async def detect(request):
     return web.json_response({"detections": found})
 
 
+def read_book(value):
+    if (not isinstance(value, dict) or type(value.get("id")) is not int or value.get("place") not in ("table", *RACK_NAMES)
+            or any(not isinstance(value.get(key), str) or not 0 < len(value[key]) <= 60 for key in ("title", "color"))):
+        raise ValueError('each of the books must have "id", "title", "color" and "place"')
+    return {key: value[key] for key in ("id", "title", "color", "place")}
+
+
+async def wish(request):
+    """Turns a request in plain words into actions, see ask.py."""
+    try:
+        body = await read_json(request)
+        text, books = body.get("text"), body.get("books")
+        if not isinstance(text, str) or not 0 < len(text.strip()) <= 500:
+            raise ValueError("text must have 1 to 500 characters")
+        if not isinstance(books, list) or len(books) > 2 * len(SLOTS):
+            raise ValueError(f"books must be a list of at most {2 * len(SLOTS)}")
+        books = [read_book(book) for book in books]
+    except ValueError as e:
+        return error(400, str(e))
+    try:
+        answer = await ask(request.app[CLAUDE], text.strip(), books)
+    except NotUnderstood as e:
+        return error(422, str(e))
+    log.info("Asked for %s (by %s)", answer["actions"], answer["by"])
+    return web.json_response(answer)
+
+
 # --- messaging demo -------------------------------------------------------------------
 # page -> server   {"type": "pose", "position", "rotation"}            the cube reports where it is
 #                  {"type": "next_position", "position"}               the cube asks where to go
@@ -232,6 +261,7 @@ def create_app():
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision()
+    app[CLAUDE] = claude()
     app[SOCKETS] = {}
     app[IDS] = itertools.count(1)
     app.add_routes([
@@ -239,6 +269,7 @@ def create_app():
         web.get("/messaging", page("messaging.html")),
         web.post("/api/plan", plan),
         web.post("/api/detect", detect),
+        web.post("/api/ask", wish),
         web.post("/api/color", color),
         web.get("/api/objects/{name}/pose", object_pose),
         web.get("/ws", messages),

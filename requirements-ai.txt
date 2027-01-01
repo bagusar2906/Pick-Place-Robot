@@ -1,0 +1,1 @@
+anthropic>=2.0  # only for free-form requests, see README

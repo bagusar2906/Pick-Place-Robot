@@ -37,6 +37,14 @@
     <h1>Book-shelving robot</h1>
     <p class="hint">A UR5e on a wheeled base carries books between piles on the table and three bookcases around the room, and finds them by their ArUco tags. Its wheels slip, so it finds its own place by the tags on the racks and the table. A suction cup stands them up and lays them down. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
 
+    <h2>Ask the robot</h2>
+    <form id="ask" class="ask">
+      <input id="wish" type="text" maxlength="500" autocomplete="off" placeholder="Bring me the chess book" aria-label="What should the robot do?">
+      <button id="send">Ask</button>
+    </form>
+    <p id="said" role="status"></p>
+    <p class="hint">Also “put the physics books in the left rack”, “bring me two red books” or “clear the table”.</p>
+
     <h2>Books</h2>
     <p class="hint" id="count"></p>
     <ul id="seen"></ul>

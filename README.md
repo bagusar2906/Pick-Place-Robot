@@ -31,6 +31,7 @@ The gripper (Robotiq 2F-85) holds a standing book by its covers, from the spine 
 so there is a suction cup on its side. That takes the top book by its cover and stands it up on the table,
 and then the fingers take it to the rack. On the way back it goes in reverse.
 
+- **Ask the robot** takes requests in plain words, see below.
 - **Fill the racks** puts away every book on the table. **Bring 5 books** fetches some from anywhere in the racks. The button beside a book moves just that one.
 - The **Drive to** buttons send the robot to a parking place. **Go home** brings it back to the table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
@@ -43,6 +44,23 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 Sizes and places are in `static/assets/cell.json`, which the page and the server both read. Restart the server after a change.
 That file is the robot's map. To put a rack elsewhere, change its `position` (the middle of its front, x and y) and `angle` (the direction one faces when looking
 into it). Keep 0.6 m free around its parking place and the way there. Racks can also be added or taken away.
+
+## Asking for books
+
+Type what you want, such as "bring me the chess book", "put the physics books in the left rack", "bring me two red books",
+"clear the table, then go to the back rack" or "get book 12". Books go by title, number or colour. "The chess book" is the first
+volume, "chess 2" the second and "the chess books" are all of them.
+
+The server understands such requests by itself (`server/ask.py`). It only acts if it knows every word. For freer ones, such as
+"something for a rainy day, but nothing heavy", it can ask Claude. That is optional and costs a little per request:
+
+```powershell
+.venv\Scripts\pip install -r requirements-ai.txt
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+```
+
+Then restart the server. Only requests that the rules do not understand are sent, along with the list of books (title, colour, place).
+Whatever Claude answers, the robot can only move books it has and drive to places it knows. The model is set in `server/ask.py`.
 
 ## How the robot knows where it is
 
@@ -83,6 +101,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Driving: shortest way around the table and the racks | `server/drive.py` |
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
+| Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
 | Web server | `server/app.py` (aiohttp) |
 | 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
 | Physics, gripper, playing a plan | `static/js/simulation.js` (Rapier) |
@@ -120,6 +139,10 @@ with an `error` text and a `target` (`"take"`, `"put"` or null) that says which 
 `view=wrist` takes 640 x 480 and returns only `id`, `name` and `corners`.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
 the rack or table it was measured from, `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
+
+`POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is `"table"` or the name of a rack, returns
+`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive", "to"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
+if it does not understand.
 
 `POST /api/color` (`{}` or `{"rgb": [r, g, b]}`) recolours the cube on every open messaging page.
 `GET /api/objects/Cube/pose` asks the newest messaging page where its cube is.
