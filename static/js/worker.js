@@ -37,7 +37,7 @@ export async function post(url, body) {
   const reply = await response.json().catch(() => ({}));
   if (response.ok) return reply;
   const error = new Error(reply.error ?? `The server failed (${response.status}).`);
-  throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things });
+  throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things, slow: reply.slow });
 }
 
 /** Whether a point on the floor belongs to the racks or the tables of the map. */

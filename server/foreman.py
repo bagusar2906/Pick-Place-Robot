@@ -1,13 +1,14 @@
-"""Has Gemini, or a model on this computer with Ollama, carry out requests that the rules in ask.py do not understand, step by step.
+"""Has Gemini, OpenAI, or a model on this computer with Ollama, carry out requests that the rules in ask.py do not understand, step by step.
 
 It calls functions, which become actions as in ask.py, each with the id of its "call". The room carries them out and tells how that went. Then it sees
-the results and goes on, until it calls nothing more and says how it ended. Nothing is kept here, nor as a conversation at Google: the room has the whole "talk",
+the results and goes on, until it calls nothing more and says how it ended. Nothing is kept here, nor as a conversation at the service: the room has the whole "talk",
 {"steps": [...], "rounds": n}, and sends it along each time, so a request also survives a restart of the server.
 """
 import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 
 import aiohttp
@@ -20,8 +21,10 @@ log = logging.getLogger("foreman")
 ADDRESS = "https://generativelanguage.googleapis.com/v1beta/interactions"
 MODEL = "gemini-helium"
 THINKING = "medium"
-TIMEOUT = 60             # s for one answer
-RETRY = (5, 20, 40)      # s before each new try if Gemini is busy or the limit per minute is reached
+OPENAI_ADDRESS = "https://api.openai.com/v1/responses"
+OPENAI_MODEL = "gpt-6-luna"  # the cheapest that calls functions
+TIMEOUT = 120            # s for one answer. Most take 20 to 50, but more when many people ask
+RETRY = (5, 20, 40)      # s before each new try if the service is busy or the limit per minute is reached
 OLLAMA_ADDRESS = "http://localhost:11434/api/chat"
 OLLAMA_MODEL = "qwen3:4b"
 OLLAMA_CONTEXT = 16384   # tokens. The list of books alone takes about 5000
@@ -66,6 +69,10 @@ TOOLS = [
 DO = {"move_books": "move", "sort_racks": "sort", "take_stock": "check", "drive": "drive"}
 
 
+class TooSlow(NotUnderstood):
+    """No answer came in time. It is worth trying again."""
+
+
 class Gemini:
     """Asks Gemini. It is never told who is asking."""
     name = "Gemini"
@@ -96,6 +103,58 @@ class Gemini:
         if status in (401, 403) or "API key" in text:
             raise NotUnderstood("Gemini did not accept the API key.")
         raise NotUnderstood("Gemini is busy. Please try again in a minute." if status >= 500 else f"Gemini could not help (error {status}).")
+
+
+class OpenAI:
+    """Asks OpenAI. Each step that comes from there has the "raw" item, which has to go back as it was."""
+    name = "OpenAI"
+
+    def __init__(self, key, model=None, address=OPENAI_ADDRESS):
+        self.key, self.model, self.address = key, model or OPENAI_MODEL, address
+
+    async def answer(self, steps):
+        """Like that of Gemini, whose steps are turned into items and back."""
+        items = []
+        for step in steps:
+            if "raw" in step:
+                items.append(step["raw"])
+            elif step["type"] == "user_input":
+                items.append({"role": "user", "content": step["content"]})
+            elif step["type"] == "function_result":
+                items.append({"type": "function_call_output", "call_id": step["call_id"], "output": step["result"][0]["text"]})
+        body = {"model": self.model, "store": False, "instructions": SYSTEM, "input": items, "tools": [tool | {"strict": False} for tool in TOOLS],
+                "reasoning": {"effort": THINKING}}
+        for wait in (*RETRY, None):
+            status, text = await _post(self, body, {"Authorization": f"Bearer {self.key}"}, TIMEOUT)
+            if status == 200:
+                return self._read(text)
+            log.warning("OpenAI answered %s: %s", status, text[:500].replace(self.key, "..."))
+            no_money = status == 429 and any(word in text for word in ("insufficient_quota", "credit_balance", "spend_limit", "usage_limit"))
+            if wait is None or status not in (429, 500, 503) or no_money:
+                break
+            await asyncio.sleep(wait)
+        if no_money:
+            raise NotUnderstood("The OpenAI account has no credit left, or has reached its spending limit.")
+        if status == 401:
+            raise NotUnderstood("OpenAI did not accept the API key.")
+        raise NotUnderstood("OpenAI is busy. Please try again in a minute." if status == 429 or status >= 500 else f"OpenAI could not help (error {status}).")
+
+    def _read(self, text):
+        try:
+            reply, steps = json.loads(text), []
+            for item in reply["output"]:
+                step = {"type": "thought", "raw": item}
+                if item["type"] == "message":
+                    parts = [part.get("text") or part.get("refusal") or "" for part in item["content"]]
+                    step |= {"type": "model_output", "content": [{"type": "text", "text": said} for said in parts]}
+                elif item["type"] == "function_call":
+                    step |= {"type": "function_call", "id": item["call_id"], "name": item["name"], "arguments": json.loads(item["arguments"] or "{}")}
+                steps.append(step)
+            if reply.get("status", "completed") == "completed":
+                return steps
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        raise NotUnderstood(NO_SENSE.format(self.name))
 
 
 class Ollama:
@@ -137,22 +196,30 @@ class Ollama:
 
 async def _post(client, body, headers, timeout):
     """(status, text) of what the service of a client answers."""
+    began = time.monotonic()
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.post(client.address, json=body, headers=headers) as response:
-                return response.status, await response.text()
+                text = await response.text()
+                log.info("%s answered after %.0f s", client.name, time.monotonic() - began)
+                return response.status, text
     except asyncio.TimeoutError:
-        raise NotUnderstood(f"{client.name} took too long to answer.")
-    except aiohttp.ClientError:
+        log.warning("%s did not answer within %s s", client.name, timeout)
+        raise TooSlow(f"{client.name} took too long to answer.")
+    except aiohttp.ClientError as e:
+        log.warning("%s could not be reached: %s", client.name, type(e).__name__)
         raise NotUnderstood(f"{client.name} could not be reached.")
 
 
 def foreman(ai, model=None):
-    """Who leads: "gemini" or "ollama", or with "auto" Gemini if there is a key for it. Otherwise None."""
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    """Who leads: "gemini", "openai" or "ollama", or with "auto" the first of these with a key. None if there is no key, or for anybody else."""
     if ai == "ollama":
         return Ollama(model)
-    return Gemini(key, model) if key and ai in ("auto", "gemini") else None
+    for name, variable, kind in (("gemini", "GEMINI_API_KEY", Gemini), ("openai", "OPENAI_API_KEY", OpenAI)):
+        key = os.environ.get(variable, "").strip()
+        if key and ai in ("auto", name):
+            return kind(key, model)
+    return None
 
 
 def _list(books):
@@ -209,6 +276,8 @@ async def lead(client, text, books, talk=None, results=()):
     if talk is None:
         steps, rounds = [{"type": "user_input", "content": f"<books>\n{_list(books)}\n</books>\n\n<request>\n{text}\n</request>"}], 0
     else:
+        if talk.get("by", client.name) != client.name:
+            raise NotUnderstood(f"{talk['by']} began this request, but now {client.name} leads. Please ask again.")
         steps, rounds = list(talk["steps"]), talk["rounds"]
         said = {result["call"]: result for result in results}
         for call in _open_calls(steps):
@@ -241,5 +310,5 @@ async def lead(client, text, books, talk=None, results=()):
         if actions or not calls:
             if not actions and not reply:
                 raise NotUnderstood(f"{client.name} did not answer that.")
-            return {"actions": actions, "reply": reply or describe(actions, books), "by": client.name.lower(), "talk": {"steps": steps, "rounds": rounds}}
+            return {"actions": actions, "reply": reply or describe(actions, books), "by": client.name.lower(), "talk": {"by": client.name, "steps": steps, "rounds": rounds}}
     raise NotUnderstood(f"{client.name} was not done after {MOST_ROUNDS} rounds, so this ends here.")

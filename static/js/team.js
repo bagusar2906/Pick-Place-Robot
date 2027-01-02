@@ -610,7 +610,12 @@ export class Team {
     const consult = async (more) => {
       for (const worker of this.workers) worker.say('Thinking…');
       const books = this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) }));
-      const answer = await this.unlessStopped(post('/api/ask', { text: args.text, books, ...more }));
+      const send = () => this.unlessStopped(post('/api/ask', { text: args.text, books, ...more }));
+      const answer = await send().catch((e) => {
+        if (!e.slow || job.stopped) throw e;
+        for (const worker of this.workers) worker.say(`${e.slow} is slow. Trying again…`);
+        return send();
+      });
       if (answer) Object.assign(args, { done: 0, results: [] }, answer);
     };
     args.moved ??= 0;

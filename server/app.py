@@ -21,7 +21,7 @@ from aiohttp.web_fileresponse import CONTENT_TYPES
 from .ask import RACK_NAMES, NotUnderstood, ask, check, claude, describe, understand
 from .cell import SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .floor import find_base, find_things, moved
-from .foreman import foreman, lead, read_talk
+from .foreman import TooSlow, foreman, lead, read_talk
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .room import Room
@@ -224,6 +224,8 @@ async def wish(request):
                 answer = await lead(leader, text, books)
         else:
             answer = await ask(request.app[CLAUDE], text, books)
+    except TooSlow as e:
+        return web.json_response({"error": str(e), "slow": leader.name}, status=422)
     except NotUnderstood as e:
         return error(422, str(e))
     log.info("Asked for %s (by %s)", answer["actions"], answer["by"])
@@ -401,8 +403,8 @@ async def no_stale_files(request, handler):
 def create_app(state_file=None, run_room=None, ai="none", model=None):
     """The state of the room and the page is kept in `state_file`, or without one only as long as the server runs.
     With `run_room`, the browser (or None to look for one), host and port, the server also runs the room.
-    `ai` is who helps with requests that the rules do not understand: "gemini", "ollama", "claude", "none",
-    or "auto" for Gemini or Claude, whichever has credentials. `model` is for the first two."""
+    `ai` is who helps with requests that the rules do not understand: "gemini", "openai", "ollama", "claude",
+    "none", or "auto" for the first of Gemini, OpenAI and Claude with credentials. `model` is for the first three."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision()
@@ -449,9 +451,9 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--state", type=Path, default=STATIC.parent / "state.json", help="where to keep what the room and the page look like")
     parser.add_argument("--browser", help="the Chrome, Edge or Chromium that runs the room, without a window")
-    parser.add_argument("--ai", choices=("auto", "gemini", "ollama", "claude", "none"), default="auto",
-                        help="who helps with requests that the rules do not understand. auto: Gemini with GEMINI_API_KEY, else Claude")
-    parser.add_argument("--model", help="the model of Gemini or Ollama")
+    parser.add_argument("--ai", choices=("auto", "gemini", "openai", "ollama", "claude", "none"), default="auto",
+                        help="who helps with requests that the rules do not understand. auto: Gemini with GEMINI_API_KEY, else OpenAI with OPENAI_API_KEY, else Claude")
+    parser.add_argument("--model", help="the model of Gemini, OpenAI or Ollama")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)

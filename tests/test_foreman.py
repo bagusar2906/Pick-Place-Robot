@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -5,7 +6,7 @@ from aiohttp import web
 
 from server import foreman
 from server.app import FOREMAN, create_app
-from server.foreman import MOST_ROUNDS, Gemini, Ollama
+from server.foreman import MOST_ROUNDS, Gemini, Ollama, OpenAI
 
 BOOKS = [{"id": 1, "title": "Atlas", "color": "red", "place": "main table"}, {"id": 2, "title": "Chess", "color": "blue", "place": "left"},
          {"id": 3, "title": "Law", "color": "red", "place": "side table"}]
@@ -28,6 +29,9 @@ async def page(aiohttp_client, aiohttp_server, monkeypatch):
     async def answer(request):
         client.asked.append((dict(request.headers), await request.json()))
         found = client.answers.pop(0) if len(client.answers) > 1 else client.answers[0]
+        if isinstance(found, float):
+            await asyncio.sleep(found)
+            found = []
         if isinstance(found, tuple):
             return web.json_response({"error": {"message": found[1]}}, status=found[0])
         if isinstance(found, str):
@@ -108,6 +112,13 @@ async def test_when_gemini_cannot_help(page, answer, message, tries):
     assert status == 422 and message in reply["error"] and "secret" not in reply["error"] and len(page.asked) == tries
 
 
+async def test_says_that_it_is_slow(page, monkeypatch, caplog):
+    monkeypatch.setattr(foreman, "TIMEOUT", 0.2)
+    page.answers = [0.6]
+    status, reply = await page.ask()
+    assert status == 422 and "too long" in reply["error"] and reply["slow"] == "Gemini" and "did not answer within" in caplog.text
+
+
 async def test_tries_again(page):
     page.answers = [(503, "overloaded"), [says("Nothing to do.")]]
     assert (await page.ask())[1]["reply"] == "Nothing to do."
@@ -137,8 +148,50 @@ async def test_ollama(page):
     assert "ollama pull" in (await page.ask())[1]["error"]
 
 
+@pytest.fixture
+def openai(page, monkeypatch):
+    lead = foreman.lead
+    monkeypatch.setattr("server.app.lead", lambda client, *more: lead(OpenAI("secret", address=page.address), *more))
+    return page
+
+
+async def test_openai(openai):
+    thought = {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "abc"}
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "To the side table.", "annotations": []}]}
+    call = {"id": "fc_1", "call_id": "call_1", "type": "function_call", "name": "move_books", "arguments": '{"books": [1], "to": "side table"}'}
+    openai.answers = [{"status": "completed", "output": [thought, message, call]},
+                      {"status": "completed", "output": [message | {"content": [{"type": "output_text", "text": "All tidy."}]}]}]
+    _, first = await openai.ask()
+    assert first["by"] == "openai" and first["reply"] == "To the side table."
+    assert first["actions"] == [{"do": "move", "books": [1], "to": "side table", "call": "call_1"}]
+    _, last = await openai.ask(talk=first["talk"], results=[{"call": "call_1", "said": "Done. Moved 1 book."}])
+    assert last["reply"] == "All tidy." and not last["actions"]
+    headers, body = openai.asked[1]
+    assert headers["Authorization"] == "Bearer secret" and body["store"] is False and body["tools"][0]["name"] == "move_books"
+    assert body["input"][1:4] == [thought, message, call]  # as they came
+    assert body["input"][4]["type"] == "function_call_output" and body["input"][4]["call_id"] == "call_1" and "Moved 1 book" in body["input"][4]["output"]
+
+    status, reply = await openai.ask(talk=first["talk"] | {"by": "Gemini"})
+    assert status == 422 and "Gemini began" in reply["error"]
+
+
+@pytest.mark.parametrize("answer, message, tries", [
+    ((401, "Incorrect API key provided"), "did not accept", 1), ((429, "insufficient_quota"), "no credit", 1), ((429, "rate_limit_exceeded"), "busy", 3),
+    ((503, "server_is_overloaded"), "busy", 3), ((404, "model_not_found"), "error 404", 1), ({"status": "incomplete", "output": []}, "no sense", 1),
+    ({"output": [{"type": "function_call", "call_id": "c", "name": "drive", "arguments": "{"}]}, "no sense", 1),
+])
+async def test_when_openai_cannot_help(openai, answer, message, tries):
+    openai.answers = [answer]
+    status, reply = await openai.ask()
+    assert status == 422 and message in reply["error"] and len(openai.asked) == tries
+
+
 async def test_chooses_who_leads(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    assert isinstance(foreman.foreman("openai"), OpenAI)
     assert isinstance(foreman.foreman("auto"), Gemini) and isinstance(foreman.foreman("ollama", "x"), Ollama) and foreman.foreman("claude") is None
     monkeypatch.delenv("GEMINI_API_KEY")
+    assert isinstance(foreman.foreman("auto"), OpenAI)
+    monkeypatch.delenv("OPENAI_API_KEY")
     assert foreman.foreman("auto") is None and create_app(ai="gemini")[FOREMAN] is None

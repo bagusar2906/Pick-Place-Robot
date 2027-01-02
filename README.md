@@ -107,6 +107,21 @@ A request that is under way survives a restart of the server.
 Only requests that the rules do not understand are sent, along with the list of books (title, colour, place) and how the steps went. On the free
 tier Google may use them to improve its products, and limits the requests per minute and day. AI Studio shows the limits. Each request takes a few.
 
+**OpenAI** costs money: a request takes a few thousand tokens per step, well under a cent with the model that is set (`gpt-6-luna`). A ChatGPT subscription
+is not the same as the API, which needs a key and credit of its own. Create a key at [platform.openai.com](https://platform.openai.com/api-keys) and set it:
+
+```powershell
+[Environment]::SetEnvironmentVariable('OPENAI_API_KEY', (Read-Host 'Key'), 'User')
+```
+
+Then, in a new terminal:
+
+```powershell
+.venv\Scripts\python -m server.app --ai openai
+```
+
+Without `--ai`, Gemini goes first if both have a key. OpenAI gets the same as Gemini does, and is asked not to store it.
+
 **Ollama** runs a model on your own computer, so nothing leaves it. It is slower, above all without a graphics card, and plans less well.
 Install [Ollama](https://ollama.com), then:
 
@@ -115,14 +130,14 @@ ollama pull qwen3:4b
 .venv\Scripts\python -m server.app --ai ollama
 ```
 
-**Claude** reads such a request once and does not lead (`server/ask.py`). It costs a little per request. It is used if there is no key for Gemini, or with `--ai claude`:
+**Claude** reads such a request once and does not lead (`server/ask.py`). It costs a little per request. It is used if there is no key for Gemini or OpenAI, or with `--ai claude`:
 
 ```powershell
 .venv\Scripts\pip install -r requirements-ai.txt
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 ```
 
-`--ai none` turns all of them off. `--model` chooses another model of Gemini or Ollama.
+`--ai none` turns all of them off. `--model` chooses another model of Gemini, OpenAI or Ollama.
 
 ## Taking stock
 
@@ -225,7 +240,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
-| Leading the robots through free-form requests | `server/foreman.py` (Gemini or Ollama) |
+| Leading the robots through free-form requests | `server/foreman.py` (Gemini, OpenAI or Ollama) |
 | Order of moves for sorting, for one robot or more | `server/sort.py` |
 | Web server | `server/app.py` (aiohttp) |
 | Starting the browser that runs the room, and passing on what it and the pages say | `server/room.py` |
@@ -285,10 +300,11 @@ With `&at=side table` as well, the picture is of that table, and each book on it
 the rack or table it was measured from (the one in `&at=`, if it is in sight), `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 
 `POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is the name of a table or rack, or `"tray"`, returns
-`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "gemini" | "ollama" | "claude"}`, or 422 with an `error`
+`{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "gemini" | "openai" | "ollama" | "claude"}`, or 422 with an `error`
 if it does not understand. In the answer the place `"table"` means any table.
-If Gemini or Ollama leads, the answer also has a `"talk"`, and each action a `"call"`. When the actions are done, send the same request again with that `"talk"`, the `"books"`
+If one of these but the rules and Claude leads, the answer also has a `"talk"`, and each action a `"call"`. When the actions are done, send the same request again with that `"talk"`, the `"books"`
 where they are now and `"results": [{"call", "said", "failed"}]`, to get the next actions. When there are none, the request is done.
+An `error` with `"slow"`, the name of who leads, means that no answer came in time. The room then tries once more.
 
 `GET /api/state` returns what was saved with `POST /api/state`: `{"room", "page"}`, each an object that only the pages look into. A part that is not sent stays as it was.
 Only the browser that runs the room can save that. It has a `?key=` which the server makes up at each start.

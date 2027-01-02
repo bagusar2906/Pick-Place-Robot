@@ -1,7 +1,7 @@
 """Turns a request such as "bring me the chess book" into actions for the robot.
 
 Plain requests are understood by the rules here. They only accept a sentence of which they know every word.
-Anything else goes to Gemini or Ollama, see foreman.py, or to Claude, if the server has one of them, else it is refused.
+Anything else goes to Gemini, OpenAI or Ollama, see foreman.py, or to Claude, if the server has one of them, else it is refused.
 
 An action is {"do": "move", "books": [numbers], "to": place}, {"do": "drive", "to": place}, {"do": "check", "to": place},
 which takes stock of a rack or a table, or {"do": "sort", "to": place, "by": "title" or "color"}. A place is "table"
