@@ -169,7 +169,7 @@ async def test_other_sites_cannot_connect(client):
 
 
 async def test_detect(client):
-    blank = cv2.imencode(".jpg", np.zeros((960, 1280), np.uint8))[1].tobytes()
+    blank = cv2.imencode(".jpg", np.zeros((720, 960), np.uint8))[1].tobytes()
     response = await client.post("/api/detect", data=blank, headers={"Content-Type": "image/jpeg"})
     assert response.status == 200 and await response.json() == {"detections": []}
     for data, content_type in ((b"nope", "image/jpeg"), (blank, "text/plain")):
@@ -186,6 +186,18 @@ async def test_scan(client):
     assert await response.json() == {"detections": [], "slots": list(range(24, 30))}
     for bad in ({"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
         assert (await client.post("/api/detect", params=query | bad, data=picture, headers={"Content-Type": "image/png"})).status == 400
+
+
+async def test_look_over_a_table(client):
+    plan = {"joints": PLAN["joints"], "base": [0, 0, 0], "look": "main table"}
+    stages = (await (await client.post("/api/plan", json=plan)).json())["stages"]
+    assert [s["name"] for s in stages] == ["survey"] * 2
+    assert (await client.post("/api/plan", json=plan | {"look": "left"})).status == 400
+    picture = cv2.imencode(".png", np.full((720, 960), 128, np.uint8))[1].tobytes()
+    query = {"view": "wrist", "joints": ",".join(map(str, stages[0]["points"][-1]["q"])), "base": "0,0,0"}
+    for at, status in (("main table", 200), ("left", 400), ("", 400)):
+        response = await client.post("/api/detect", params=query | {"at": at}, data=picture, headers={"Content-Type": "image/png"})
+        assert response.status == status and (status != 200 or await response.json() == {"detections": []})
 
 
 async def test_sort(client):

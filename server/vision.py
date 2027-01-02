@@ -1,16 +1,17 @@
 """Finds the ArUco tags on the books in the camera images.
 
-Every book has the same tag on its top edge and its spine, and others on its covers, so that the
-camera above a table sees one whether the book stands or lies. Its position and lens are known
-(camera.json) and so is the height of a standing book, so each tag corner is found by following its
+Every book has the same tag on its top edge and its spine, and others on its covers, so that from above
+one can be seen whether the book stands or lies. The camera on the gripper reads the spine, to tell which
+book is in front of the gripper, and it looks down on a table to find the books there. Where it is follows
+from the arm's joints, and the height of a standing book is known, so each tag corner is found by following its
 pixel's ray down to that height. The size of a cover's tag tells how high it is, and so what the book lies on.
-This needs no depth and has no mirror ambiguity. The camera on the wrist reads the tag on the spine,
-to tell which book is in front of the gripper.
+This needs no depth and has no mirror ambiguity.
 
 The camera on the base looks for the two tags on each rack and table. From where they appear in the
 picture follows where the robot is. That is relative to the rack it sees: if the rack is not quite where the
 map has it, the result is the place on the map from which things would look the same.
 """
+import copy
 import json
 import math
 from pathlib import Path
@@ -18,7 +19,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, MAIN_TABLE, RACK, SLOTS, TABLE, TABLES, from_table, tag_size, thickness_of, to_base
+from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, RACK, SLOTS, TABLE, TABLES, from_table, tag_size, thickness_of, to_base
 
 SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
 # The covers' tags are 60 mm wide. The camera sees them 0.2 mm smaller, which would make a pile seem 4 mm lower.
@@ -35,6 +36,7 @@ TO_LIGHT = np.round(255 * np.where(_V <= 0.04045, _V / 12.92, ((_V + 0.055) / 1.
 SHADOW_SHIFT = 0.8       # pixels between a corner in the picture and by light, from which a shadow is to blame
 REFINING = cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 30, 0.01
 HEIGHT_TOLERANCE = 0.01  # m, for the height of a cover. The thinnest book is 0.03
+MOST_EDGE_SKEW = 1.2     # the same for the small tag on a top edge. The one on the spine looks more skewed than that
 MOST_SKEW = 1.05         # longest to shortest side of a cover's tag. More means that the book is tilted
 
 
@@ -56,6 +58,12 @@ class Camera:
         self.axes = np.array([right, np.cross(forward, right), forward])  # image right, image down, forward
         self.focal = self.size[1] / 2 / math.tan(math.radians(data["vertical_fov_degrees"]) / 2)
         self.centre = np.array([self.size[0] - 1, self.size[1] - 1]) / 2  # OpenCV counts from pixel centres
+
+    def carried(self, pose):
+        """The same camera on something at `pose` (4 x 4)."""
+        camera = copy.copy(self)
+        camera.position, camera.axes = pose[:3, :3] @ self.position + pose[:3, 3], self.axes @ pose[:3, :3].T
+        return camera
 
     def to_plane(self, pixels, height):
         """Where the rays through `pixels` (n x 2) meet the horizontal plane at `height`."""
@@ -80,21 +88,36 @@ class Vision:
                 parameters.adaptiveThreshConstant = 2  # with the usual 7 it misses a tag of a rack now and then
             self.detectors[view] = cv2.aruco.ArucoDetector(DICTIONARY, parameters)
 
-    def detect(self, encoded, view="table", at=MAIN_TABLE):
-        """Books in an encoded (JPEG or PNG) image from camera `view`, for "table" the one above the table `at`. Raises ValueError for bad input."""
-        if view == "table" and at not in TABLES:
-            raise ValueError(f"at must be one of {', '.join(TABLES)}")
-        camera = self.cameras.get(view)
+    def detect(self, encoded, view="wrist"):
+        """Which books are in an encoded (JPEG or PNG) image from camera `view`. Raises ValueError for bad input."""
         found = {}
         for tag, pixels in self._tags(encoded, view):
-            if tag >= FIRST_LANDMARK:
-                continue
+            number = tag % MOST_BOOKS
+            if tag < FIRST_LANDMARK and number not in found:
+                found[number] = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
+        return [found[number] for number in sorted(found)]
+
+    def read_table(self, encoded, tool, table):
+        """Books on the table `table`, from a picture of the camera on the gripper, whose frame in the room is `tool` (4 x 4).
+
+        "size" tells how large a tag is in the picture, in pixels. Of two pictures the one where it is larger tells better where a book is.
+        """
+        if table not in TABLES:
+            raise ValueError(f"at must be one of {', '.join(TABLES)}")
+        x, y, yaw = TABLES[table]
+        frame = np.eye(4)
+        frame[:3, :3], frame[:3, 3] = to_base((x, y, yaw)).T, (x, y, 0)
+        camera = self.cameras["wrist"].carried(np.linalg.inv(frame) @ tool)
+        found = {}
+        for tag, pixels in self._tags(encoded, "wrist", shaded=True):
             side, number = divmod(tag, MOST_BOOKS)
-            book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
-            if view == "table":
-                book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number), at)
-            # The camera above can also see the top edge of a book that lies, at a slant. Keep the better tag.
-            if number not in found or book.get("on_table") and not found[number].get("on_table"):
+            if tag >= FIRST_LANDMARK or not number:
+                continue
+            book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist(),
+                    "size": round(float(np.linalg.norm(pixels - np.roll(pixels, -1, axis=0), axis=1).mean()), 1)}
+            book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number), table)
+            # It may see the spine of a standing book as well as its top edge, and the top edge of one that lies as well as its cover.
+            if number not in found or book["on_table"] and not found[number]["on_table"]:
                 found[number] = book
         return [found[number] for number in sorted(found)]
 
@@ -182,8 +205,8 @@ class Vision:
             pose[2] = math.remainder(pose[2], 2 * math.pi)
         return pose, error
 
-    def _tags(self, encoded, view):
-        """(number, corners in pixels) of every tag in a picture, in order."""
+    def _tags(self, encoded, view, shaded=False):
+        """(number, corners in pixels) of every tag in a picture, in order. `shaded` takes more care, for tags on which there may be the edge of a shadow."""
         if view not in self.cameras:
             raise ValueError(f"view must be one of {', '.join(self.cameras)}")
         camera = self.cameras[view]
@@ -194,17 +217,20 @@ class Vision:
             raise ValueError("the image must be {} x {} pixels".format(*camera.size))
         light = TO_LIGHT[image]
         found = self._markers(light, view)
-        if view == "table":
+        if shaded:
             # Where the edge of a shadow runs over a tag, its white in the shadow is darker than it should be. In the
             # picture itself that matters less. Only the corners are better measured by light.
             # If they are far apart, the edge of the shadow was taken for the tag's.
-            exact = dict(found)
+            # The same number may be in the picture twice, on the spine and the top edge of a book.
             for tag, pixels in self._markers(image, view):
-                if tag not in exact:
-                    exact[tag] = cv2.cornerSubPix(light, pixels.reshape(4, 1, 2).copy(), (3, 3), (-1, -1), REFINING).reshape(4, 2)
-                astray = np.linalg.norm(exact[tag] - pixels, axis=1) > SHADOW_SHIFT
-                exact[tag] = np.where(astray[:, None], pixels, exact[tag])
-            found = list(exact.items())
+                size = np.linalg.norm(pixels[0] - pixels[2])
+                same = next((i for i, (other, corners) in enumerate(found) if other == tag and np.linalg.norm((corners - pixels).mean(axis=0)) < size / 2), None)
+                if same is None:
+                    same = len(found)
+                    found.append((tag, cv2.cornerSubPix(light, pixels.reshape(4, 1, 2).copy(), (3, 3), (-1, -1), REFINING).reshape(4, 2)))
+                exact = found[same][1]
+                astray = np.linalg.norm(exact - pixels, axis=1) > SHADOW_SHIFT
+                found[same] = tag, np.where(astray[:, None], pixels, exact)
         return sorted(found, key=lambda item: item[0])
 
     def _markers(self, image, view):
@@ -240,8 +266,10 @@ class Vision:
             yaw = turn if cover == "front" else math.remainder(turn + math.pi, 2 * math.pi)
             z = TABLE["top"] + bottom + thickness / 2
         else:
+            points = camera.to_plane(pixels, TABLE["top"] + HEIGHT)
             centre, yaw, size = self._measure(camera, pixels, TABLE["top"] + HEIGHT, tag_size(thickness))
-            plausible = abs(size - 1) < SIZE_TOLERANCE
+            sides = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1)
+            plausible = abs(size - 1) < SIZE_TOLERANCE and sides.max() < MOST_EDGE_SKEW * sides.min()  # else it is on the spine
             z = TABLE["top"] + HEIGHT / 2
         # All this is as seen from where the robot parks at the table.
         x, y = centre

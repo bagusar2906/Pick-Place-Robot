@@ -9,20 +9,10 @@ const SRGB = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
   return 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
 });
 
-/** For each robot the cameras above the tables, which they share, the one on its gripper, which sees the spine in front of it, and the one on its base. */
-export async function createCameras({ renderer, scene }, robots, cell, canvases) {
+/** For each robot the camera on its gripper, which sees the spine in front of it or a table below it, and the one on its base. */
+export async function createCameras({ renderer, scene }, robots, canvases) {
   const { views } = await (await fetch('/static/assets/camera.json')).json();
-  const tables = Object.fromEntries(cell.tables.map(({ name, x, y, turn }) => {
-    const mount = new THREE.Group();
-    mount.position.set(x, y, 0);
-    mount.rotation.z = turn;
-    scene.add(mount);
-    const camera = new TagCamera('table', renderer, scene, mount, canvases[name], views.table);
-    camera.query = () => ({ at: name });
-    return [name, camera];
-  }));
   return robots.map(({ tcp, base }) => ({
-    ...tables,
     wrist: new TagCamera('wrist', renderer, scene, tcp, canvases.wrist, views.wrist),
     base: new TagCamera('base', renderer, scene, base, canvases.base, views.base),
   }));

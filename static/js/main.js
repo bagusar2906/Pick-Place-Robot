@@ -8,7 +8,7 @@ import { createViewer } from './viewer.js';
 import { DRAWN } from './worker.js';
 
 const STAGE_NAMES = {
-  look: 'Look at a shelf', drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
+  look: 'Look at a shelf', survey: 'Look at the table', drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
   insert: 'Put on the shelf', lower: 'Put on the table', stand: 'Stand it up', lay: 'Lay it down', retreat: 'Back off', home: 'Return',
 };
 const PAINT = [{ shell: 0xe2e6ec, lines: 0x35c2ff }, { shell: 0xf2a65a, lines: 0xff9a3c }];  // of each robot, and of its way and outline
@@ -41,7 +41,7 @@ async function main() {
   viewer.scene.add(...await Promise.all(marked.map(async (at, i) => standRack(await makeLandmarks(cell.landmarks, i, at.side), at))));
   viewer.scene.add(sim.floor.group);
   viewer.camera.layers.enable(DRAWN);
-  const cameras = await createCameras(viewer, robots, cell, { 'main table': $('main-table-camera'), 'side table': $('side-table-camera'), wrist: $('wrist-camera'), base: $('base-camera') });
+  const cameras = await createCameras(viewer, robots, { wrist: $('wrist-camera'), base: $('base-camera') });
   const team = new Team(sim, cell, cameras, PAINT.map(({ lines }) => lines), { say: setStatus, tell: (text) => { $('said').textContent = text; } });
   const drawings = robots.map((robot, i) => {
     const laser = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xff3b30, size: 0.035 }));  // what its scanner sees
@@ -437,20 +437,19 @@ async function main() {
     if (onTray) $('count').textContent += ` ${count(onTray)} on ${onTray === selected.trayed.size ? 'its' : 'their'} tray${onTray === selected.trayed.size ? '' : 's'}.`;
     const wrong = [...shelved].filter(([slot, id]) => !sim.isIn(slot, id)).length;
     if (wrong) $('count').textContent += ` Really ${count(wrong)} ${wrong === 1 ? 'is' : 'are'} not where it says.`;
-    const onTables = team.seenOnTables();
     for (const { book, row, button, detail } of bookRows) {
       const carrier = team.carrierOf(book.id);
       const slot = where.get(book.id);
       row.style.order = slot === undefined ? 0 : 1;  // those on the table first
-      const found = onTables.find((d) => d.id === book.id);
+      const listed = team.tabled.get(book.id), found = listed?.seen;
       const task = team.errandOf(book.id);
-      button.disabled = task === 'ending' || !busy && !team.isStored(book.id) && !found?.on_table;
+      button.disabled = task === 'ending';
       const action = task ? 'Cancel' : slot === undefined ? 'To rack' : 'To table';
       if (button.textContent !== action) {
         button.textContent = action;
         button.setAttribute('aria-label', task ? `Cancel moving ${book.name}` : `${book.name} ${action.toLowerCase()}`);
       }
-      let text = selected.tableCameras.find(({ error }) => error)?.error ?? 'not seen, maybe under another book';
+      let text = listed ? `${listed.table}, not in sight so far` : 'not on any list';
       if (sim.isHeld(book)) text = 'in a gripper';
       else if (slot !== undefined) text = `${cell.slots[slot].rack} rack, shelf ${cell.slots[slot].shelf}, place ${cell.slots[slot].place}`;
       else if (carrier) text = `on the tray of ${nameOf(carrier).replace(/^./, (c) => c.toLowerCase())}`;
@@ -458,7 +457,7 @@ async function main() {
       else if (found) {
         const error = Math.hypot(found.position[0] - book.object.position.x, found.position[1] - book.object.position.y) * 1000;
         text = (found.flat ? found.on_pile ? 'on a pile, ' : 'lying, ' : 'standing, ') + `${found.table}, x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
-          + (book.atRest ? `, off by ${error.toFixed(1)} mm` : '');
+          + (!book.atRest ? '' : error < 30 ? `, off by ${error.toFixed(1)} mm` : ', but it has been moved since');
       }
       if (detail.textContent !== text) detail.textContent = text;
     }
@@ -484,8 +483,7 @@ async function main() {
   let sinceRefresh = 1;
   viewer.start((seconds) => {
     sim.update(seconds);
-    for (const camera of team.selected.tableCameras) camera.update(seconds);
-    // The pictures from above keep the list of books up to date. The others are only to look at.
+    // In between the robots take pictures of their own. These are only to look at.
     for (const name of ['wrist', 'base']) if (isShown(name)) team.selected.cameras[name].update(seconds);
     sinceRefresh += seconds;
     if (sinceRefresh < 0.1) return;

@@ -39,7 +39,7 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 - **Robots** sets whether there are two or one. This starts the scene afresh. Of two, the chosen one shows its cameras, plan and joints, and does what takes only one.
 - The **Drive to** buttons send the chosen robot to a parking place. **Go home** brings it back to the main table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
-- **Take stock** looks at every shelf and corrects the robot's list of books. **Mix up books** moves some without the robot knowing.
+- **Take stock** looks at every shelf and table and corrects the robot's list of books. **Mix up books** moves some without the robot knowing.
 - **Sort** puts the books of one rack, or of all, in order by title or colour.
 - Books go to the emptiest rack unless you choose one.
 - Books are brought to any table unless you choose one. They are left there in piles, or standing if you choose so.
@@ -97,7 +97,7 @@ Whatever Claude answers, the robot can only move books it has and drive to place
 
 The robot fetches books by its own list of what is where. It starts with a correct one, but somebody may move books. Then the
 gripper's camera notices the wrong spine, and the robot does not take the book. **Take stock** puts the list right: the robot parks
-at each rack and holds the gripper's camera 45 cm in front of every shelf, where it can read all six spines at once. Which place a
+at each rack and holds the gripper's camera 45 cm in front of every shelf, where it can read all six spines at once. It also looks at both tables. Which place a
 spine is in follows from where the robot stands, how it holds its arm and where the tag is in the picture. A place in view without
 a tag counts as empty. At the end the page says which books were not where the list had them.
 
@@ -162,15 +162,23 @@ the gripper it waits until the way is free, or until **Stop**.
 
 Every book has a tag (ArUco 4x4_1000) on its top edge and the same one on its spine. Its covers have tags of their own: 300 and 600 more.
 
-1. A camera **above each table** sends its picture to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV.
-   The camera's position and lens are known (`static/assets/camera.json`) and so is a book's height, so each tag's
-   pixels give the book's position and direction. The page shows how far off that is.
-   Where the edge of a shadow runs over a tag, the tag is looked for in two versions of the picture.
+1. The camera **on the gripper** finds the books on a table. Parked there, the robot takes two pictures from above, one of each half, and sends them
+   to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV. Where the camera is follows from the arm's joints, its lens is known
+   (`static/assets/camera.json`) and so is a book's height, so each tag's pixels give the book's position and direction. The page shows how far off that is,
+   mostly less than 1 mm. Where the edge of a shadow runs over a tag, the tag is looked for in two versions of the picture.
    In a pile it sees only the top book. How large the tag looks tells how high the pile is, to about 2 mm.
-2. The camera **on the gripper** reads the spine before the fingers grip a book, so it never takes the wrong one,
+2. The same camera reads the spine before the fingers grip a book, so the robot never takes the wrong one,
    and again after it has put the book down. It also reads the shelves when taking stock.
 3. The camera **on the base** sees the tags of the racks and the tables, see above.
-4. The page keeps a list of which book is where in the racks. It starts with a complete one, and taking stock corrects it. The cameras above the tables cannot see into the racks.
+
+There is no camera above the tables, so the robots only know what one of them has seen, and they tell each other:
+
+- They keep a list of which book is in which place of a rack or on which table. It starts with a correct one. Where on a table a book lies they only know after a look.
+- A robot looks each time it has parked at a table, as it never stands in quite the same place twice, and again after it has taken a book with the suction cup or put one down there.
+- If you move a book on a table, they do not notice before the next look. The page says so beside the book.
+- If a book is not where the list has it, the robot looks for it on the other table too. If it is in sight on neither, the page says so and the robots go on with the next one.
+- A book in the gripper blocks the camera's view. So books for a table ride on the tray, and the robot looks at the table before it takes them off.
+  Only if the tray is full does it put a book from the gripper where the last look showed room.
 
 The planner gets these positions, never the simulator's own. `tools/make_tags.py` writes the patterns of the tags.
 
@@ -203,7 +211,6 @@ Good to know:
 - The planner keeps the arm, the gripper and the carried book clear of the tables, the racks, the other books and the arm itself.
 - Once the fingers or the suction cup touch a book it is attached to the gripper until the gripper opens. Friction is not simulated.
 - The cameras are where the robot believes they are, and the arm goes exactly where it is told. On a real robot both have to be calibrated.
-- A book that has been under others since the start counts as being on the main table until a camera sees it. So "clear the side table" may leave one that was hidden in a pile.
 - The scanner only minds the base while it drives. The arm does not stop for people beside a parked robot.
 - The robots do not look out for each other's arms. They keep clear by staying apart.
 - Things on the floor are not solid in the physics. Nothing but the scanner keeps the robot from driving through them.
@@ -223,15 +230,16 @@ The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
 `{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
 `{"joints", "base", "scan": rack}` passes the gripper's camera along the shelves of a rack: one stage `look` for each.
+`{"joints", "base", "look": table}` holds it above the two halves of a table: two stages `survey`, and the arm stays there.
 `{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm.
 A drive goes around what the scanner has `"seen"`, a list of up to 1000 points [x, y] in the room. It also stays clear of other `"robots"`, a list of their base poses. With `"locate": true` it first corrects `"base"` by what was seen, and returns it. The answer lists the `"things"` as
 `{"centre", "yaw", "half"}`, rectangles with half their length and width. The planner answers 400 for malformed input and 422 when there is no motion,
 with an `error` text and a `target` (`"take"`, `"put"`, `"floor"` if something is in the way, or null) that says which place is the trouble.
 
-`POST /api/detect?view=table&at=side table` (the main table without `at`) with a 1280 x 960 JPEG or PNG returns
-`{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table", "table"}]}`.
-`view=wrist` takes 960 x 720 and returns only `id`, `name` and `corners`. With `&joints=` (6 angles) and `&base=` (x, y, heading),
-separated by commas, a spine in a rack also has its `slot`, and `slots` lists all places in the picture.
+`POST /api/detect?view=wrist` with a 960 x 720 JPEG or PNG returns `{"detections": [{"id", "name", "corners"}]}`.
+With `&joints=` (6 angles) and `&base=` (x, y, heading), separated by commas, a spine in a rack also has its `slot`, and `slots` lists all places in the picture.
+With `&at=side table` as well, the picture is of that table, and each book on it has `position`, `yaw`, `flat`, `thickness`, `on_pile`, `on_table`, `table` and
+`size`: how large its tag is in the picture, in pixels. Of two pictures, trust the one where it is `on_table` and larger.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
 the rack or table it was measured from (the one in `&at=`, if it is in sight), `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 

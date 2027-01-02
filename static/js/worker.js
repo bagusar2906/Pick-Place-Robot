@@ -54,20 +54,21 @@ function mapOf({ table, tableMiddles, rack }) {
 export class Worker {
   constructor(team, machine, cameras, color) {
     Object.assign(this, { team, machine, cameras, color, cell: team.cell, index: machine.index, number: machine.index + 1 });
-    this.tableCameras = this.cell.tables.map(({ name }) => cameras[name]);
     this.trayed = new Map();  // its list of what is on its tray: place on the tray -> book id
     this.text = '';           // what it is doing
     this.plans = new THREE.Group();  // the way it means to drive, and what it drives around
     this.isOnMap = mapOf(this.cell);
     machine.isBlocked = (poses) => this.isBlocked(poses);
     machine.onStage = (index) => { this.stageAt = this.shown + this.firstStage + index; };
-    cameras.wrist.query = () => ({ joints: machine.robot.angles.join(), base: machine.belief.join() });
+    cameras.wrist.query = () => ({ joints: machine.robot.angles.join(), base: machine.belief.join(), ...(this.over && { at: this.over }) });
     this.reset();
   }
 
   reset() {
     this.trayed.clear();
     this.steady = null;    // where it has parked and not driven since. Then the arm need not fold in between
+    this.isFresh = false;  // whether it has seen all of the table there as it is now
+    this.over = null;      // the table it is looking at
     this.landmark = null;  // the table or rack by which it last found its place
     this.place = null;     // the parking place it takes up
     this.wants = null;     // the one it is waiting for
@@ -87,7 +88,7 @@ export class Worker {
       this.machine.setSuction(false);
     }
     this.plans.clear();
-    this.steady = null;
+    this.leave();
     this.settle();
   }
 
@@ -96,6 +97,12 @@ export class Worker {
   say(text) { this.text = text; }
 
   isHome() { return this.machine.robot.angles.every((angle, i) => Math.abs(angle - this.cell.robot.home[i]) < 0.01); }
+
+  /** What it knows by having parked does not hold any more. */
+  leave() {
+    this.steady = null;
+    this.isFresh = false;
+  }
 
   /** Whether it is on its way, with the arm folded. It checks its place by the tags before the arm works again. */
   isRolling() { return this.steady === null && this.isHome() && Boolean(this.machine.run) && /^(Driving|Parking)/.test(this.text); }
@@ -109,20 +116,6 @@ export class Worker {
   async look(camera) {
     const seen = await camera.look();
     if (camera.error) throw new Error(camera.error);
-    return seen;
-  }
-
-  /** What the cameras above the tables saw last. A book that is seen on a table counts as being there. */
-  onTables() {
-    const seen = new Map();
-    for (const { detections } of this.tableCameras) for (const found of detections) if (!seen.get(found.id)?.on_table) seen.set(found.id, found);
-    return [...seen.values()];
-  }
-
-  async lookAtTables() {
-    await Promise.all(this.tableCameras.map((camera) => this.look(camera)));
-    const seen = this.onTables();
-    for (const { id, table, on_table: onTable } of seen) if (onTable) this.team.lastTable.set(id, table);
     return seen;
   }
 
@@ -168,7 +161,7 @@ export class Worker {
   }
 
   async fold() {
-    return this.isHome() || Boolean(this.machine.held) || this.goHome(await this.lookAtTables());
+    return this.isHome() || Boolean(this.machine.held) || this.goHome(this.team.seenOnTables());
   }
 
   // --- finding its own place --------------------------------------------------------
@@ -270,7 +263,7 @@ export class Worker {
   /** Goes to where the robot is in nobody's way. Resolves to false if stopped. */
   async stepAside() {
     const { x, y, turn } = this.cell.waiting[this.index];
-    this.steady = null;
+    this.leave();
     if (!await this.fold()) return false;
     return this.inTraffic(async () => {
       this.say('Making room for the other robot…');
@@ -407,7 +400,7 @@ export class Worker {
 
   /** Drives to the parking place `name` and makes sure by its tags that it stands there. Resolves to false if stopped. */
   async park(name, seen) {
-    this.steady = null;
+    this.leave();
     // The arm may be in front of the camera on the base.
     if (!this.isHome() && !this.machine.held && !await this.goHome(seen)) return false;
     if (!await this.claim(name)) return false;
@@ -438,19 +431,56 @@ export class Worker {
 
   // --- moving books ---------------------------------------------------------------
 
-  /** The books the cameras see on the tables. If this robot's arm may hide some, it gets out of the way first. */
+  /**
+   * What is known of the books on the tables. If the robot is parked at one and something may have changed there, it first
+   * looks at all of it with the camera on its gripper. Where a book is follows from where the arm is, so it is right for the arm
+   * even if the robot is not quite where it thinks.
+   */
   async survey() {
-    const { team } = this;
-    let seen = await this.lookAtTables();
-    const missing = () => team.sim.books.some((book) => !team.isStored(book.id) && !team.sim.isHeld(book) && !seen.some(({ id }) => id === book.id));
-    if ((this.cell.isTable(this.place) || team.workers.length === 1) && missing() && !this.isHome()) {
-      this.say('Some books are hidden. Moving the arm out of the way…');
-      await this.goHome(seen);
-      if (!this.stopped) seen = await this.lookAtTables();
+    const { team, cameras, place: table } = this;
+    if (table === null || !this.cell.isTable(table) || this.steady !== table || this.isFresh || this.machine.held) return team.seenOnTables();
+    this.say(`Looking at the ${table}…`);
+    const { stages } = await this.requestPlan({ look: table, others: this.othersThan(null, team.seenOnTables()) });
+    if (this.stopped) return team.seenOnTables();
+    this.showStages(stages);
+    const found = new Map();
+    this.over = table;
+    try {
+      for (let i = 0; i < stages.length; i++) {
+        if (!await this.play(stages, i, i + 1)) return team.seenOnTables();
+        for (const book of await this.look(cameras.wrist)) {
+          const { on_table: isGood, size } = found.get(book.id) ?? { size: 0 };
+          // Of two looks the better one counts.
+          if (!found.has(book.id) || (book.on_table === isGood ? book.size > size : book.on_table)) found.set(book.id, book);
+        }
+      }
+    } finally {
+      this.over = null;
     }
-    // Somebody took these out of where the lists have them.
-    for (const { id, on_table: onTable } of seen) if (onTable) team.forget(id);
-    return seen;
+    team.noteTable(table, [...found.values()]);
+    this.isFresh = true;
+    return team.seenOnTables();
+  }
+
+  /** Parks at the table `name`, if it is not there already, and looks at it. Resolves to false if stopped. */
+  async visit(name) {
+    if (this.steady !== name) {
+      if (!await this.park(name, this.team.seenOnTables())) return false;
+      this.steady = name;
+    }
+    await this.survey();
+    return !this.stopped;
+  }
+
+  /** Looks for book `id` on the tables, first where the list has it. Resolves to false if stopped. */
+  async search(id) {
+    const { team } = this, first = team.rackOf(id);
+    const order = this.cell.tables.map(({ name }) => name).sort((a, b) => (b === first) - (a === first));
+    for (const name of order) {
+      if (!await this.visit(name)) return false;
+      if (team.tabled.get(id)?.seen) break;
+    }
+    return true;
   }
 
   /** Free slots, best first: a rack where no other robot works, the emptiest one, then the shelves and places that are easiest to see. */
@@ -521,29 +551,35 @@ export class Worker {
     const name = team.nameOf(id), fromTray = take.tray !== undefined;
     const placeName = ({ i, slot = i, table }) => (slot === undefined ? table : cell.slots[slot].rack);
     const reserve = ({ i }) => { if (i !== undefined) team.reserved.set(i, this); };  // so that the other robot does not fill it
-    const forget = () => (fromTray ? this.trayed.delete(take.tray) : team.shelved.delete(take.slot));
+    const forget = () => {
+      team.forget(id);
+      if (take.table) team.tabled.set(id, { table: take.table, seen: null });  // should it be put back there by hand
+    };
     this.clearStages();
     let targets = choose(seen);
     reserve(targets[0]);
     const station = placeName(fromTray ? targets[0] : take);
     if (this.steady !== station) {
       if (!await this.park(station, seen)) return null;
-      // The other robot may have been busy meanwhile.
-      seen = (await this.lookAtTables()).filter((book) => book.id !== id);
+      this.steady = station;
+      // The other robot may have been busy meanwhile, and somebody at the table.
+      seen = (await this.survey()).filter((book) => book.id !== id);
+      if (this.stopped) return null;
       targets = choose(seen);
     }
-    this.steady = station;
     if (fromTray) targets = targets.filter((at) => placeName(at) === station);
     if (!targets.length) throw new Error(`There is no free place for ${name} any more.`);
     this.say(`Planning for ${name}…`);
     let others = this.othersThan(id, seen);
-    let { target, stages, hold } = await this.firstPossible(targets, (at) => this.requestPlan({ take, put: toPut(at), others }));
+    let { target, stages, hold, flat } = await this.firstPossible(targets, (at) => this.requestPlan({ take, put: toPut(at), others }));
     if (this.stopped) return null;
     reserve(target);
     this.showStages(stages);
     this.say(where(target));
 
     const byFingers = stages.some((stage) => stage.gripper === 'close');
+    // What is under a book comes to light when the cup takes it. Where a book lands has to be seen.
+    if (!byFingers || target.table) this.isFresh = false;
     const grip = stages.findIndex((stage) => stage.name === 'reach');
     if (!await this.play(stages, 0, grip)) return null;
     if (byFingers) {
@@ -560,6 +596,7 @@ export class Worker {
       return null;
     }
     if (!machine.held) {
+      this.isFresh = false;
       await this.goHome(seen);
       throw new Error(`The gripper could not get hold of ${name}.`);
     }
@@ -572,13 +609,13 @@ export class Worker {
       const goal = placeName(target);
       if (!await this.park(goal, seen)) return null;
       this.steady = goal;
-      seen = (await this.lookAtTables()).filter((book) => book.id !== id);
+      seen = team.seenOnTables().filter((book) => book.id !== id);  // with a book in the gripper it cannot look again
       others = this.othersThan(id, seen);
       const there = choose(seen).filter((at) => placeName(at) === goal);
       const same = there.findIndex((at) => at.i !== undefined && at.i === target.i);
       if (same > 0) there.unshift(...there.splice(same, 1));
       if (!there.length) throw new Error(`There is no free place for ${name} any more.`);
-      ({ target, stages } = await this.firstPossible(there, (at) => this.requestPlan({ hold, put: { ...toPut(at), thickness: team.thicknessOf(id) }, others })));
+      ({ target, stages, flat } = await this.firstPossible(there, (at) => this.requestPlan({ hold, put: { ...toPut(at), thickness: team.thicknessOf(id) }, others })));
       if (this.stopped) return null;
       this.showStages(stages);
       this.say(where(target));
@@ -586,8 +623,14 @@ export class Worker {
     }
     const backedOff = stages.findIndex((stage) => stage.name === 'retreat') + 1;
     const enlist = () => {
+      team.forget(id);
       if (target.i !== undefined) team.shelved.set(target.i, id);
-      if (target.tray !== undefined) this.trayed.set(target.tray, id);
+      else if (target.tray !== undefined) this.trayed.set(target.tray, id);
+      else {
+        // Until it looks again, this is where the book should be.
+        const { x, y, z, turn, table } = target;
+        team.tabled.set(id, { table, seen: { id, position: [x, y, z], yaw: turn, flat: flat ?? null, thickness: team.thicknessOf(id), table, on_table: true } });
+      }
     };
     if (!await this.play(stages, next, backedOff)) {
       if (!machine.held) enlist();  // stopped after it had let go
@@ -600,8 +643,9 @@ export class Worker {
   }
 
   /**
-   * Takes book `id` `to` the "racks" (if given, to this `rack` or `slot`), a table, given by its name or as "table" for any, or its "tray", in up to four moves: only
-   * a standing book fits in a rack or on the tray, and only a standing one can be laid down.
+   * Takes book `id` `to` the "racks" (if given, to this `rack` or `slot`), a table, given by its name or as "table" for any, or its "tray", in several moves: only
+   * a standing book fits in a rack or on the tray, and only a standing one can be laid down. On the way to a table it rides on the tray, so that
+   * the robot has its gripper free to look at the table first.
    * Resolves to where it is now, or null if stopped.
    */
   async move(id, to, { rack = this.team.rack, slot: only } = {}) {
@@ -616,20 +660,15 @@ export class Worker {
     };
     const full = to === 'tray' ? 'The tray is full.' : rack ? `The ${rack} rack is full.` : 'The racks are full.';
     if (!toTable && !room().length) throw new Error(full);
-    // With the other robot at its table, that one's arm may hide the book.
-    const on = team.rackOf(id);
-    if (this.others.length && this.cell.isTable(on) && this.steady !== on) {
-      if (!await this.park(on, await this.lookAtTables())) return null;
-      this.steady = on;
-    }
-    for (let moves = 0; moves < 5; moves++) {
+    if (!team.isStored(id) && !await this.search(id)) return null;
+    for (let moves = 0; moves < 7; moves++) {
       const seen = await this.survey();
       if (this.stopped) return null;
       const slot = team.slotWith(id), tray = this.trayWith(id);
       const others = seen.filter((d) => d.id !== id);
       const book = team.isStored(id) ? null : seen.find((d) => d.id === id);
       if (book !== null) {
-        if (!book) throw new Error(`The camera does not see ${name}. It may be under another book.`);
+        if (!book) throw Object.assign(new Error(`${name} is not in sight on the tables. It may be under another book.`), { unseen: true });
         if (!book.on_table) throw new Error(`${name} is neither standing nor lying flat on a table.`);
         if (toTable && Boolean(book.flat) === piling && (!goal || book.table === goal)) return book.table;
       }
@@ -638,8 +677,8 @@ export class Worker {
       let choose, toPut, where;
       if (book?.flat) {
         [choose, toPut, where] = [(on) => this.standingPlaces(book.on_pile ? [...on, book] : on, !toTable, book.table), place, () => `Standing ${name} up.`];
-      } else if (to === 'tray') {
-        [choose, toPut, where] = [room, (target) => target, () => `Taking ${name} to the tray.`];
+      } else if (to === 'tray' || (toTable && tray === undefined && (!book || isMoving) && this.freeTray().length)) {
+        [choose, toPut, where] = [() => this.freeTray(), (target) => target, () => `Taking ${name} to the tray.`];
       } else if (to === 'racks') {
         [choose, toPut, where] = [room, ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
       } else if (book && !isMoving) {
@@ -651,16 +690,17 @@ export class Worker {
       const target = await this.carry(id, take, choose, toPut, where, others);
       if (!target) return null;
       if (target.i !== undefined) return describe(target);
-      if (target.tray !== undefined) return 'the tray';
+      if (to === 'tray' && target.tray !== undefined) return 'the tray';
     }
     throw new Error(`${name} did not end up where it should.`);
   }
 
-  /** Passes the gripper's camera along the shelves of the rack `name` and corrects the list of books. Resolves to false if stopped. */
+  /** Looks at the table `name`, or passes the gripper's camera along the shelves of that rack, and corrects the list of books. Resolves to false if stopped. */
   async checkRack(name) {
     const { team, cameras } = this;
     this.clearStages();
-    const seen = await this.lookAtTables();
+    if (this.cell.isTable(name)) return this.visit(name);
+    const seen = team.seenOnTables();
     if (!await this.fold() || !await this.park(name, seen)) return false;
     this.say(`Looking at the books in the ${name} rack…`);
     const { stages } = await this.requestPlan({ scan: name, others: this.othersThan(null, seen) });

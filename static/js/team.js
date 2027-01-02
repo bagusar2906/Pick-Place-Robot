@@ -17,7 +17,8 @@ export class Team {
     // The list of what is in the racks: slot index -> book id. It starts with a complete one and is kept up
     // to date with what the cameras on the grippers see.
     this.shelved = new Map(sim.inventory);
-    this.lastTable = new Map(); // book id -> the table where it was last seen
+    // What is on the tables: book id -> { table, seen }, where `seen` is how a robot last saw it, or null if not, as it may be under another.
+    this.tabled = new Map();
     this.reserved = new Map();  // slot index -> the robot that is taking a book there
     this.places = new Map();    // parking place -> the robot that is there or on its way there
     this.driving = null;        // the robot that may drive
@@ -30,6 +31,7 @@ export class Team {
     this.isPiling = true;       // whether books are left on the tables in piles
     this.thicknessOf = (id) => this.bookOf(id).thickness;  // the robots know every book's size
     this.workers = sim.machines.map((machine, i) => new Worker(this, machine, cameras[i], colors[i]));
+    this.listTables();
     this.selected = this.workers[0];  // does what one robot is enough for
     this.rackNames = cell.rack.sides.map(({ name }) => name);
   }
@@ -45,18 +47,35 @@ export class Team {
 
   isStored(id) { return this.slotWith(id) !== undefined || this.carrierOf(id) !== undefined; }
 
-  /** What the cameras above the tables saw last. */
-  seenOnTables() { return this.workers[0].onTables(); }
+  /** What the robots last saw on the tables. */
+  seenOnTables() { return [...this.tabled.values()].map(({ seen }) => seen).filter(Boolean); }
+
+  /** At the start the robots know which books are on which table, but not where there. */
+  listTables() {
+    this.tabled.clear();
+    for (const { id, start, object } of this.sim.books) if (start) this.tabled.set(id, { table: this.cell.tableAt(object.position), seen: null });
+  }
+
+  /** Puts on the list what a robot has `found` on a whole `table`. Books that should be there and are not in sight may be under others. */
+  noteTable(table, found) {
+    for (const entry of this.tabled.values()) if (entry.table === table) entry.seen = null;
+    for (const seen of found) {
+      if (!seen.on_table && this.isStored(seen.id)) continue;
+      this.forget(seen.id);  // somebody may have taken it out of where the lists have it
+      this.tabled.set(seen.id, { table, seen });
+    }
+  }
 
   /** Where a book is: the name of a rack or a table, or "tray". Without a better idea it is on the main table. */
   rackOf(id) {
     return this.cell.slots[this.slotWith(id)]?.rack
-      ?? (this.carrierOf(id) ? 'tray' : this.seenOnTables().find((d) => d.id === id)?.table ?? this.lastTable.get(id) ?? this.cell.tables[0].name);
+      ?? (this.carrierOf(id) ? 'tray' : this.tabled.get(id)?.table ?? this.cell.tables[0].name);
   }
 
   /** Takes a book off all lists. */
   forget(id) {
     this.shelved.delete(this.slotWith(id));
+    this.tabled.delete(id);
     for (const { trayed } of this.workers) for (const [tray, other] of trayed) if (other === id) trayed.delete(tray);
   }
 
@@ -64,6 +83,7 @@ export class Team {
     this.sim.reset();
     this.shelved.clear();
     for (const [slot, id] of this.sim.inventory) this.shelved.set(slot, id);
+    this.listTables();
     for (const worker of this.workers) worker.reset();
   }
 
@@ -308,18 +328,21 @@ export class Team {
   /** Sends a robot to a parking place. */
   drive(name, robot = this.selected) {
     return this.together(async (worker) => {
-      const seen = await worker.lookAtTables();
-      if (await worker.fold()) await worker.park(name, seen);
+      if (this.cell.isTable(name)) await worker.visit(name);
+      else if (await worker.fold()) await worker.park(name, this.seenOnTables());
     }, [robot]);
   }
 
   /**
    * Takes the books `ids` `to` the "racks", the name of a table, or "table" for any of them. Each robot takes its share: as many as fit ride on its tray, and one
    * more stays in the gripper. Resolves to how many they moved, or null if stopped.
-   * Books the arm cannot move, or that the camera does not see, are skipped and reported at the end.
+   * Books the arm cannot move, or that are nowhere in sight, are skipped and reported at the end.
+   * With `all` that is also every book that turns up on a table.
    */
-  async moveAll(ids, to, rack = this.rack) {
+  async moveAll(ids, to, rack = this.rack, { all = false } = {}) {
     const left = new Set(ids), skipped = new Map(), claims = new Map(), active = new Set(), idle = new Set();
+    const done = new Set(), looked = new Set();  // books that were moved, and tables that were looked at or are about to be
+    const toTable = to !== 'racks';
     for (const id of ids) if (this.carrierOf(id)) claims.set(id, this.carrierOf(id));
     let moved = 0;
     const work = async (worker) => {
@@ -328,8 +351,15 @@ export class Team {
         // Those in a pile can be seen once what is on them is gone.
         const seen = await worker.survey();
         if (this.job.stopped) return;
+        if (worker.isFresh) looked.add(worker.place);
+        if (all) for (const d of seen) if (d.on_table && !done.has(d.id)) left.add(d.id);
         const open = [...left].filter((id) => !skipped.has(id) && (claims.get(id) ?? worker) === worker);
-        if (!open.length) return;
+        // Tables to look at, first the one where it is. Books not in sight are looked for where the list has them, then elsewhere.
+        const hidden = new Set(open.filter((id) => !this.isStored(id) && !seen.some((d) => d.id === id)).map((id) => this.rackOf(id)));
+        let unknown = all || hidden.size ? this.cell.tables.map(({ name }) => name).filter((name) => !looked.has(name)) : [];
+        if (!all && ([...hidden].some((name) => worker.isTaken(name)) || unknown.some((name) => hidden.has(name)))) unknown = unknown.filter((name) => hidden.has(name));
+        unknown = unknown.filter((name) => !worker.isTaken(name)).sort((a, b) => (b === worker.place) - (a === worker.place));
+        if (!open.length && !unknown.length) return;
         const aboard = open.filter((id) => worker.trayWith(id) !== undefined);
         const waiting = open.filter((id) => this.slotWith(id) !== undefined || seen.some((d) => d.id === id && d.on_table));
         // First those where the robot is, then where most are, but rather not where the other robot works.
@@ -342,8 +372,21 @@ export class Team {
         }
         const promised = [...claims].filter(([id, other]) => other !== worker && left.has(id)).length;  // places the other robot needs
         const fits = worker.freeTray().length && (to !== 'racks' || worker.freeSlots(rack).length > aboard.length + promised);
-        const load = loading && waiting.length && fits && open.length - aboard.length > 1 && aboard.length < share - 1;
-        const id = loading && waiting.length ? waiting[0] : aboard[0];
+        // To a table all ride on the tray, as the gripper has to be free to look there first.
+        const load = loading && waiting.length && fits && (toTable ? aboard.length < share : open.length - aboard.length > 1 && aboard.length < share - 1);
+        const id = loading && waiting.length && (load || !toTable || !aboard.length) ? waiting[0] : aboard[0];
+        if (id === undefined && unknown.length) {
+          const [name] = unknown;
+          idle.delete(worker);
+          looked.add(name);
+          worker.heading = name;
+          try {
+            if (!await worker.visit(name)) return;
+          } finally {
+            worker.heading = null;
+          }
+          continue;
+        }
         if (id === undefined) {
           // The other robot may uncover one or make room, but not if it waits as well.
           idle.add(worker);
@@ -359,11 +402,13 @@ export class Team {
           if (await worker.move(id, load ? 'tray' : to, { rack }) === null) return;
           if (!load) {
             left.delete(id);
+            done.add(id);
             moved += 1;
           }
           skipped.clear();  // the book that moved may have been in the way
         } catch (e) {
-          if (!e.noMotion || worker.machine.held) throw e;
+          if (worker.machine.held || !(e.noMotion || e.unseen)) throw e;
+          if (e.unseen) continue;  // it is among the missing now
           skipped.set(id, `${this.nameOf(id)}: ${e.message}`);
           if (worker.trayWith(id) === undefined) claims.delete(id);
         } finally {
@@ -380,7 +425,7 @@ export class Team {
     }
     if (this.job.stopped) return null;
     const unseen = [...left].filter((id) => !skipped.has(id)).map((id) => this.nameOf(id));
-    if (unseen.length) skipped.set(null, `The camera does not see ${unseen.join(' or ')}. It may be under another book, or in a rack where Take stock finds it.`);
+    if (unseen.length) skipped.set(null, `Not in sight on the tables: ${unseen.join(', ')}. It may be under another book, or in a rack where Take stock finds it.`);
     if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
     this.moved = moved;
     return moved;
@@ -388,8 +433,7 @@ export class Team {
 
   /** Takes every book on the tables and on the trays to the racks. */
   async fillRacks(rack = this.rack) {
-    await (this.workers.find(({ place }) => this.cell.isTable(place)) ?? this.workers[0]).survey();
-    const moved = await this.moveAll(this.sim.books.map(({ id }) => id).filter((id) => this.slotWith(id) === undefined), 'racks', rack);
+    const moved = await this.moveAll(this.sim.books.map(({ id }) => id).filter((id) => this.slotWith(id) === undefined), 'racks', rack, { all: true });
     const full = this.shelved.size === this.cell.slots.length ? ' The racks are full.' : '';
     return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on a table.${full}`;
   }
@@ -402,8 +446,8 @@ export class Team {
     return `Done. Moved ${count(moved)} to the ${table || 'tables'}.`;
   }
 
-  /** Has the robots look at the shelves of the racks `names`. Resolves to what they found, in words, or to null if stopped. */
-  async takeStock(names = this.rackNames) {
+  /** Has the robots look at the racks and tables `names`. Resolves to what they found, in words, or to null if stopped. */
+  async takeStock(names = [...this.rackNames, ...this.cell.tables.map(({ name }) => name)]) {
     const before = new Map([...this.shelved].map(([slot, id]) => [id, slot])), left = [...names];
     await this.together(async (worker) => {
       while (left.length) {
@@ -414,11 +458,12 @@ export class Team {
       }
     }, this.workers.slice(0, names.length));
     if (this.job.stopped) return null;
-    const onTable = new Set(this.seenOnTables().map((d) => d.id));
+    const onTable = new Set(this.seenOnTables().map((d) => d.id)), hidden = [...this.tabled].filter(([, { table, seen }]) => !seen && names.includes(table)).map(([id]) => id);
     const list = (ids) => (ids.length > 6 ? `${ids.length} books` : ids.map((id) => this.nameOf(id)).join(', '));
     const moved = [...this.shelved].filter(([slot, id]) => before.get(id) !== slot).map(([, id]) => id);
     const gone = [...before.keys()].filter((id) => !this.isStored(id) && !onTable.has(id));
-    return `Done. ${count(this.shelved.size)} in the racks. `
+    return `Done. ${count(this.shelved.size)} in the racks${names.some((name) => this.cell.isTable(name)) ? ` and ${onTable.size} in sight on the tables` : ''}. `
+      + (hidden.length ? `Probably under others: ${list(hidden)}. ` : '')
       + (moved.length ? `Not where the list had them: ${list(moved)}.` : 'All are where the list has them.')
       + (gone.length ? ` Not found: ${list(gone)}.` : '');
   }
@@ -473,7 +518,6 @@ export class Team {
   async fulfil(text) {
     this.tell('');
     for (const worker of this.workers) worker.say('Thinking…');
-    await this.workers[0].survey();
     const { actions, reply } = await post('/api/ask', {
       text, books: this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) })) });
     this.tell(reply);

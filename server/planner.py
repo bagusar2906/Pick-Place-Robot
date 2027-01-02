@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .cell import CELL, GRIP, LENGTH, HEIGHT, MAIN_TABLE, PARKING, RACKS, TABLE_BOXES, THICKNESS, TRAY_BOX, Box, book_box, parking_for, pile_below, table_at, to_base
+from .cell import CELL, GRIP, LENGTH, HEIGHT, MAIN_TABLE, PARKING, RACKS, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, Box, book_box, parking_for, pile_below, table_at, to_base
 from .drive import drive, robot_at
 from .floor import obstacle
 from .kinematics import Robot, rotation, translation
@@ -36,6 +36,10 @@ CHASSIS = Box((0, 0, 0), 0, (-CELL["base"]["length"] / 2, -CELL["base"]["width"]
 NEARBY = 1.8            # things further from the base than this cannot be hit
 LOOK_FROM = (0.45, 0.42, 0.48)     # m from a rack at which the gripper's camera sees a whole shelf
 LOOK_HEIGHTS = (0, 0.1, -0.1, 0.2, -0.2, 0.3, 0.4)  # m, of the camera above the tags on the spines
+# From where the gripper's camera looks at a table, at what, and how far it is turned about that line (degrees,
+# 0 has the far edge at the top). The open fingers
+# hide the lower corners of its picture. These two were searched for so that the rest of both pictures shows the whole table.
+TABLE_LOOKS = [((0.336, -0.161, 1.476), (0.569, -0.177, 0.75), 79), ((0.396, 0.218, 1.458), (0.658, 0.31, 0.75), -4)]
 SAMPLE_PERIOD = 0.05    # time between trajectory points (s)
 
 
@@ -438,19 +442,57 @@ class Planner:
             path = [q]
         return self._timed([*stages, ("home", self.joint_path(path[-1], HOME), None)])
 
+    def look_over(self, joints, name):
+        """Plans two looks with the gripper's camera that show all of the table `name`. The arm ends where it took the second.
+
+        The robot has to be parked there. What is on the table may have changed, so on the way the arm stays above all that could be.
+        """
+        if not parked(self.base, TABLES[name]):
+            raise PlanningError("The robot is not parked at that table.")
+        (x0, x1), (y0, y1) = CELL["table"]["x"], CELL["table"]["y"]
+        pile = CELL["piles"]["height"]
+        careful = self.with_books([Box((*TABLES[name][:2], 0), TABLES[name][2], (x0, y0, 0), (x1, y1, CELL["table"]["top"] + max(HEIGHT, pile) + 0.02)).seen_from(self.base)])
+        path = self._start(joints)
+        stages = []
+        # First the one that the arm is closer to.
+        looks = TABLE_LOOKS if self.robot.tcp(path[-1])[1, 3] < 0 else TABLE_LOOKS[::-1]
+        for eye, target, turn in looks:
+            options = sorted(((np.abs(q - path[-1]).max(), k, q) for raised in (0, 0.03, -0.03)
+                              for k, q in enumerate(self.robot.solve_ik(self._pose(np.add(eye, (0, 0, raised)), np.array(target), turn, (1, 0, 0)), path[-1]))),
+                             key=lambda option: option[:2])
+            for q in (q for _, _, q in options if careful.is_free(q)):
+                try:
+                    # Where it starts it may be among the books. Those are where it has put them or just seen them.
+                    planner = careful if careful.is_free(path[-1]) else self
+                    path = path[:-1] + planner.joint_path(path[-1], q)
+                    break
+                except PlanningError:
+                    continue
+            else:
+                raise PlanningError("The arm cannot bring the camera above the table.")
+            stages.append(("survey", path, None))
+            path = [q]
+        return self._timed(stages)
+
     def _views(self, rack, height, distance, above):
         """Tool poses from which the camera looks at the middle of a shelf's tags, as (pose, how far it is above them)."""
         target = rack.origin + (0, 0, height)
         eye = target - distance * rack.direction + (0, 0, above)
         eye, target = (to_base(self.base) @ (point - (*self.base[:2], 0)) for point in (eye, target))
+        for turn in (0, 180):  # the gripper either way up
+            yield self._pose(eye, target, turn), above
+
+    def _pose(self, eye, target, turn, up=(0, 0, 1)):
+        """The tool pose at which the camera is at `eye` and looks at `target`, both in the robot's frame,
+        with `up` at the top of the picture but for a turn of the camera about that line by `turn` degrees."""
         forward = (target - eye) / np.linalg.norm(target - eye)
-        for up in (1, -1):  # the gripper either way up
-            right = np.cross(forward, (0, 0, up))
-            right /= np.linalg.norm(right)
-            pose = np.eye(4)
-            pose[:3, :3] = np.column_stack([right, np.cross(forward, right), forward]) @ WRIST_CAMERA.axes
-            pose[:3, 3] = eye - pose[:3, :3] @ WRIST_CAMERA.position
-            yield pose, above
+        level = np.cross(forward, up)
+        level /= np.linalg.norm(level)
+        right = level * math.cos(math.radians(turn)) + np.cross(forward, level) * math.sin(math.radians(turn))
+        pose = np.eye(4)
+        pose[:3, :3] = np.column_stack([right, np.cross(forward, right), forward]) @ WRIST_CAMERA.axes
+        pose[:3, 3] = eye - pose[:3, :3] @ WRIST_CAMERA.position
+        return pose
 
     def move_book(self, joints, take, put):
         """Plans every stage of moving a book from Place `take`, where the robot is parked, to Place `put`.

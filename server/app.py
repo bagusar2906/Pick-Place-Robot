@@ -17,7 +17,7 @@ from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .ask import RACK_NAMES, NotUnderstood, ask, claude
-from .cell import MAIN_TABLE, SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
+from .cell import SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .floor import find_base, find_things, moved
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
@@ -87,7 +87,7 @@ def read_place(value, name):
 
 async def plan(request):
     """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put"),
-    driving to a base pose ("drive") around what the scanner has "seen" on the floor and the other "robots", looking along the shelves of a rack ("scan"), or without any of those folding the arm."""
+    driving to a base pose ("drive") around what the scanner has "seen" on the floor and the other "robots", looking along the shelves of a rack ("scan"), looking over a table ("look"), or without any of those folding the arm."""
     try:
         body = await read_json(request)
         joints = numbers(body.get("joints"), 6, "joints")
@@ -107,7 +107,10 @@ async def plan(request):
         rack = body.get("scan")
         if rack is not None and rack not in RACK_NAMES:
             raise ValueError(f"scan must be one of {', '.join(RACK_NAMES)}")
-        moving = goal is None and rack is None and ("take" in body or "put" in body or hold is not None)
+        over = body.get("look")
+        if over is not None and over not in TABLES:
+            raise ValueError(f"look must be one of {', '.join(TABLES)}")
+        moving = goal is None and rack is None and over is None and ("take" in body or "put" in body or hold is not None)
         put = read_place(body.get("put"), "put") if moving else None
         take = read_place(body.get("take"), "take") if moving and hold is None else None
         others = body.get("others", [])
@@ -127,6 +130,8 @@ async def plan(request):
             return planner.drive_to(joints, goal, things, robots), put, None
         if rack:
             return planner.scan(joints, rack), put, None
+        if over:
+            return planner.look_over(joints, over), put, None
         if take:
             return planner.move_book(joints, take, put)
         return (planner.place_book(joints, hold, put) if put else planner.go_home(joints)), put, None
@@ -143,22 +148,24 @@ async def plan(request):
 async def detect(request):
     """Finds the tags in an image from the camera named in ?view=, sent as the request body.
 
-    The view "table" is from above a table, the one named in ?at=. The view "base" sees the racks and the tables, and also tells where the robot is, if possible as seen from the one named in ?at=. For the view "wrist" the query may
-    have the arm's "joints" and the "base" pose, separated by commas. Then the answer tells in which slots the books are."""
+    The view "base" sees the racks and the tables, and also tells where the robot is, if possible as seen from the one named in ?at=. For the
+    view "wrist" the query may have the arm's "joints" and the "base" pose, separated by commas. Then the answer tells in which slots the
+    books are or, with the name of a table in ?at=, where on that table."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
-        image, view = await request.read(), request.query.get("view", "table")
-        table = request.query.get("at", MAIN_TABLE)
+        image, view = await request.read(), request.query.get("view", "wrist")
         if view == "base":
             found, location = await asyncio.to_thread(request.app[VISION].find_base, image, request.query.get("at"))
             return web.json_response({"detections": found, "location": location})
         if view == "wrist" and "joints" in request.query:
             joints, base = (numbers([float(v) for v in request.query.get(key, "").split(",")], count, key) for key, count in (("joints", 6), ("base", 3)))
             tool = translation((*base[:2], 0)) @ rotation((0, 0, 1), base[2]) @ request.app[ROBOT].tcp(np.array(joints))
+            if "at" in request.query:
+                return web.json_response({"detections": await asyncio.to_thread(request.app[VISION].read_table, image, tool, request.query["at"])})
             found, slots = await asyncio.to_thread(request.app[VISION].read_shelves, image, tool)
             return web.json_response({"detections": found, "slots": slots})
-        found = await asyncio.to_thread(request.app[VISION].detect, image, view, table)
+        found = await asyncio.to_thread(request.app[VISION].detect, image, view)
     except ValueError as e:
         return error(400, str(e))
     return web.json_response({"detections": found})

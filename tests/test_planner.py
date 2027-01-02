@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, from_table, parking_for, thickness_of
+from server.cell import Box, CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, from_table, parking_for, thickness_of
 from server.drive import BASE, OBSTACLES, ROBOT_ROOM, are_close, drive, find_way, robot_at
 from server.kinematics import Robot, level_pose, translation
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
@@ -60,7 +60,7 @@ def check(planner, stages, others=(), take=None, put=None, book=finger_holds()[0
         assert np.all(np.abs(np.diff(q, axis=0) / np.diff(t)[:, None]) <= robot.max_velocity * 1.01)
         assert joints is None or np.allclose(q[0], joints, atol=1e-5)
         joints = q[-1]
-        reaching = stage["name"] not in ("approach", "fold", "carry", "home", "look")
+        reaching = stage["name"] not in ("approach", "fold", "carry", "home", "look", "survey")
         place = {"approach": take, "reach": take, "retreat": put, "home": put}.get(stage["name"])
         aware = Planner(robot, [*others, *([place] if place and not reaching else [])], planner.base)
         aware.clearance = 0.004  # what is left of the gap between the steps the planner checks
@@ -361,6 +361,26 @@ def test_looks_at_every_shelf(planner, name):
         assert {i for i, slot in enumerate(SLOTS) if slot.rack == name} == set(seen)
     with pytest.raises(PlanningError, match="not parked"):
         planner.scan(HOME, name)
+
+
+@pytest.mark.parametrize("name", TABLES)
+def test_looks_over_a_table(planner, name):
+    """From the folded arm, and again from where the arm ends."""
+    here = Planner(planner.robot, (), PARKING[name])
+    (x0, x1), (y0, y1) = CELL["table"]["x"], CELL["table"]["y"]
+    # Nothing on the table may be hit, whatever is there.
+    full = Box((*TABLES[name][:2], 0), TABLES[name][2], (x0, y0, 0), (x1, y1, TABLE["top"] + max(HEIGHT, CELL["piles"]["height"])))
+    start = HOME
+    for _ in range(2):
+        stages = here.look_over(start, name)
+        assert [stage["name"] for stage in stages] == ["survey"] * 2
+        check(here, stages)
+        aware = here.with_books([full.seen_from(here.base)])
+        aware.clearance = 0.004
+        assert all(aware.is_free(np.array(point["q"])) for stage in stages for point in stage["points"])
+        start = np.array(stages[-1]["points"][-1]["q"])
+    with pytest.raises(PlanningError, match="not parked"):
+        Planner(planner.robot, (), PARKING["left"]).look_over(HOME, name)
 
 
 def test_robots_have_room_for_each_other():

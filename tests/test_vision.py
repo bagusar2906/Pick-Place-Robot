@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from server.cell import CELL, HEIGHT, LANDMARKS, LENGTH, PARKING, SLOTS, SPOTS, TABLE, Place, tag_size, thickness_of, to_base
+from server.planner import HOME, Planner
 from server.vision import COVER_TAG_SIZE, DICTIONARY, Vision
 
 TOP = TABLE["top"] + HEIGHT
@@ -17,12 +18,38 @@ def vision():
     return Vision()
 
 
+@pytest.fixture(scope="module")
+def looks():
+    """Where the gripper is, as seen from the robot, when its camera looks at the two halves of a table."""
+    planner = Planner()
+    return [planner.robot.tcp(np.array(stage["points"][-1]["q"])) for stage in planner.look_over(HOME, "main table")]
+
+
+@pytest.fixture(scope="module")
+def see(vision, looks):
+    """Shows both pictures of a table with these tags on it, given as seen from the robot. Of two finds of a book the better counts, as in worker.js."""
+    def see(tags, table="main table", shade=None):
+        x, y, yaw = PARKING[table]
+        base = np.eye(4)
+        base[:3, :3], base[:3, 3] = to_base((x, y, yaw)).T, (x, y, 0)
+        best = {}
+        for tool in looks:
+            camera = vision.cameras["wrist"].carried(tool)
+            picture = photo(camera, tags, fingers=True, shade=shade and (lambda image: shade(camera, image)))
+            for book in vision.read_table(picture, base @ tool, table):
+                json.dumps(book)  # the web server has to send it
+                if book["id"] not in best or (book["on_table"], book["size"]) > (best[book["id"]]["on_table"], best[book["id"]]["size"]):
+                    best[book["id"]] = book
+        return [best[number] for number in sorted(best)]
+    return see
+
+
 def flat(x, y, yaw, height=TOP):
     """A tag's centre and the directions of its right and its top, for one lying flat."""
     return (x, y, height), (math.cos(yaw), math.sin(yaw), 0), (-math.sin(yaw), math.cos(yaw), 0)
 
 
-def photo(camera, tags, noise=3):
+def photo(camera, tags, noise=3, fingers=False, shade=None):
     """A camera image of tags, given as (tag, (centre, right, top))."""
     scale = 2  # drawn larger and shrunk, for smooth edges
     image = np.full((camera.size[1] * scale, camera.size[0] * scale), 190, np.uint8)
@@ -40,20 +67,24 @@ def photo(camera, tags, noise=3):
         image = np.where(mask > 127, cv2.warpPerspective(face, matrix, size, flags=cv2.INTER_AREA), image)
     # Light is what blurs, not the grey values of the picture.
     light = cv2.resize((image / 255) ** 2.2, camera.size, interpolation=cv2.INTER_AREA)
+    if shade:
+        light = shade(light)
     image = 255 * light ** (1 / 2.2)
+    if fingers:  # the open gripper hides the lower corners
+        image[430:, :290] = image[430:, 670:] = 50
     image += np.random.default_rng(0).normal(0, noise, image.shape)
     return cv2.imencode(".jpg", image.clip(0, 255).astype(np.uint8))[1].tobytes()
 
 
-def test_pixels_and_planes_are_inverse(vision):
-    camera = vision.cameras["table"]
+def test_pixels_and_planes_are_inverse(vision, looks):
+    camera = vision.cameras["wrist"].carried(looks[0])
     points = np.array([[0.7, 0.2, 0.65], [0.9, -0.1, 0.65]])
     assert np.allclose(camera.to_plane(camera.to_pixels(points), 0.65), points)
 
 
-def test_finds_every_book(vision):
+def test_finds_every_book(see):
     books = [(i + 1, spot.position[0], spot.position[1], spot.yaw + 0.1 * i) for i, spot in enumerate(SPOTS)]
-    found = vision.detect(photo(vision.cameras["table"], [(tag, flat(*at)) for tag, *at in books]))
+    found = see([(tag, flat(*at)) for tag, *at in books])
     assert [d["name"] for d in found] == [f"BOOK-00{i}" for i in range(1, 6)]
     for detection, (_, x, y, yaw) in zip(found, books):
         assert math.dist(detection["position"], (x, y, TABLE["top"] + HEIGHT / 2)) < 0.001
@@ -62,8 +93,8 @@ def test_finds_every_book(vision):
 
 
 @pytest.mark.parametrize("at", [flat(0.75, 0, 0, TOP + 0.15), flat(0.45, 0, 0)])
-def test_notices_a_book_that_is_not_standing_on_the_table(vision, at):
-    (found,) = vision.detect(photo(vision.cameras["table"], [(1, at)]))
+def test_notices_a_book_that_is_not_standing_on_the_table(see, at):
+    (found,) = see([(1, at)])
     assert not found["on_table"]
 
 
@@ -76,41 +107,40 @@ def test_wrist_camera_reads_the_spine(vision, side):
 
 @pytest.mark.parametrize("below", [0, 0.03, 0.045, 0.077, 0.12, 0.18])
 @pytest.mark.parametrize("flat, block, side", [("front", 300, 1), ("back", 600, -1)])
-def test_measures_the_height_of_a_pile(vision, below, flat, block, side):
+def test_measures_the_height_of_a_pile(see, below, flat, block, side):
     for x, y, yaw in ((0.63, -0.35, -0.5), (0.75, 0.3, 2.0)):
         place = Place((x, y, TABLE["top"] + below + thickness_of(3) / 2), yaw, flat=flat)
         book = place.pose()
         tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2)
-        (found,) = vision.detect(photo(vision.cameras["table"], [(block + 3, (tag, side * book[:3, 0], book[:3, 2]))]))
-        json.dumps(found)  # the web server has to send it
+        (found,) = see([(block + 3, (tag, side * book[:3, 0], book[:3, 2]))])
         assert (found["id"], found["flat"], found["on_pile"], found["on_table"]) == (3, flat, below > 0, True)
         assert found["thickness"] == thickness_of(3) and math.dist(found["position"][:2], place.position[:2]) < 0.002
         assert abs(found["position"][2] - place.position[2]) < (0.004 if below else 1e-5)
         assert abs(math.remainder(found["yaw"] - yaw, 2 * math.pi)) < math.radians(2)
 
 
-def test_one_entry_for_a_book_seen_twice(vision):
+def test_one_entry_for_a_book_seen_twice(see):
     """A book that lies: its cover, and its top edge, which faces sideways."""
     place = Place((0.63, -0.3, TABLE["top"] + thickness_of(3) / 2), 0, flat="front")
     book = place.pose()
     cover = (book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + (0, 0, thickness_of(3) / 2), book[:3, 0], book[:3, 2])
-    (found,) = vision.detect(photo(vision.cameras["table"], [(303, cover), (3, flat(0.9, 0.3, 0, 0.3))]))
+    (found,) = see([(303, cover), (3, flat(0.9, 0.3, 0, 0.3))])
     assert found["flat"] == "front" and found["on_table"]
 
 
 @pytest.mark.parametrize("number", range(1, 8))
-def test_reads_the_tag_of_any_thickness(vision, number):
-    (found,) = vision.detect(photo(vision.cameras["table"], [(number, flat(0.95, 0.35, 0.7))]))
+def test_reads_the_tag_of_any_thickness(see, number):
+    (found,) = see([(number, flat(0.95, 0.35, 0.7))])
     assert found["thickness"] == thickness_of(number) and math.dist(found["position"][:2], (0.95, 0.35)) < 0.0015
 
 
-def test_notices_a_book_at_an_impossible_height(vision):
-    (found,) = vision.detect(photo(vision.cameras["table"], [(301, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))]))
+def test_notices_a_book_at_an_impossible_height(see):
+    (found,) = see([(301, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))])
     assert not found["on_table"]
 
 
-def test_empty_table(vision):
-    assert vision.detect(photo(vision.cameras["table"], [])) == []
+def test_empty_table(see):
+    assert see([]) == []
 
 
 @pytest.mark.parametrize("data", [b"", b"not an image", cv2.imencode(".png", np.zeros((4, 4), np.uint8))[1].tobytes()])
@@ -170,8 +200,9 @@ def test_no_location_without_landmarks(vision):
     assert vision.find_base(photo(vision.cameras["base"], [])) == ([], None)
 
 
-def test_the_other_cameras_leave_the_landmarks_out(vision):
-    assert vision.detect(photo(vision.cameras["table"], [(903, flat(0.76, 0, 0))])) == []
+def test_the_landmarks_are_no_books(vision, see):
+    assert see([(903, flat(0.76, 0, 0))]) == []
+    assert vision.detect(photo(vision.cameras["wrist"], [(903, ((0.07, 0, 0), (0, -1, 0), (0, 0, 1)))])) == []
 
 
 def test_reads_which_book_is_in_which_slot(vision):
@@ -210,14 +241,13 @@ def test_tags_of_racks_side_by_side_do_not_touch():
                 assert math.dist(one["position"], other["position"]) > 2 * marks["rack"] + marks["face"] + 2 * 0.04 + 0.01
 
 
-def test_finds_books_on_the_side_table(vision):
-    """The camera there has the same view as the one above the main table."""
+def test_finds_books_on_the_side_table(vision, looks, see):
     x, y, yaw = PARKING["side table"]
-    (found,) = vision.detect(photo(vision.cameras["table"], [(5, flat(0.8, 0.2, 0.3))]), at="side table")
+    (found,) = see([(5, flat(0.8, 0.2, 0.3))], "side table")
     assert math.dist(found["position"], (x - 0.2, y + 0.8, TABLE["top"] + HEIGHT / 2)) < 0.001
     assert abs(found["yaw"] - yaw - 0.3) < 0.03 and found["on_table"] and found["table"] == "side table"
     with pytest.raises(ValueError, match="at must be"):
-        vision.detect(photo(vision.cameras["table"], []), at="left")
+        vision.read_table(photo(vision.cameras["wrist"], []), looks[0], "left")
 
 
 def test_every_landmark_has_a_tag_of_its_own():
@@ -226,15 +256,31 @@ def test_every_landmark_has_a_tag_of_its_own():
     assert sorted(tags) == list(range(901, 921)) and len(patterns) == 921 and list(LANDMARKS["side table"]) == [919, 920]
 
 
+@pytest.mark.parametrize("x", [0.6, 0.7, 0.8, 0.93])
+@pytest.mark.parametrize("y", [-0.36, -0.18, 0, 0.18, 0.36])
+@pytest.mark.parametrize("turn", [-0.5, 0.5])
+def test_no_place_on_the_table_is_hidden(see, x, y, turn):
+    """Neither for a book that stands nor for one that lies."""
+    yaw = math.atan2(y, x) + turn
+    lies = Place((x, y, TABLE["top"] + thickness_of(3) / 2), yaw, flat="front").pose()
+    cover = lies[:3, 3] + CELL["book"]["cover_tag"] * lies[:3, 2] + (0, 0, thickness_of(3) / 2), lies[:3, 0], lies[:3, 2]
+    (found,) = see([(4, flat(x, y, yaw))])
+    assert found["on_table"] and found["flat"] is None and math.dist(found["position"][:2], (x, y)) < 0.002
+    assert abs(math.remainder(found["yaw"] - yaw, 2 * math.pi)) < math.radians(3)
+    (found,) = see([(303, cover)])
+    assert found["on_table"] and found["flat"] == "front" and math.dist(found["position"][:2], (x, y)) < 0.002
+
+
 @pytest.mark.parametrize("edge", np.linspace(-0.04, 0.04, 17).round(3))
 @pytest.mark.parametrize("dark", [0.3, 0.4, 0.5])
-def test_finds_a_tag_on_the_edge_of_a_shadow(vision, edge, dark):
-    camera = vision.cameras["table"]
-    x, y = 0.75, 0.1
-    image = cv2.imdecode(np.frombuffer(photo(camera, [(301, flat(x, y, 0.4, TABLE["top"] + thickness_of(1)))]), np.uint8), cv2.IMREAD_GRAYSCALE)
-    column = round(camera.to_pixels([(x, y + edge, TABLE["top"] + thickness_of(1))])[0][0])
-    light = (image / 255) ** 2.2
-    light[:, :column] *= dark
-    (found,) = vision.detect(cv2.imencode(".png", (255 * light ** (1 / 2.2)).astype(np.uint8))[1].tobytes())
+def test_finds_a_tag_on_the_edge_of_a_shadow(see, edge, dark):
+    x, y, height = 0.75, 0.1, TABLE["top"] + thickness_of(1)
+
+    def shade(camera, light):
+        rows, columns = np.indices(light.shape)
+        across = camera.to_plane(np.column_stack([columns.ravel(), rows.ravel()]), height)[:, 1].reshape(light.shape)
+        return np.where(across > y + edge, light * dark, light)
+
+    (found,) = see([(301, flat(x, y, 0.4, height))], shade=shade)
     centre = np.subtract((x, y), CELL["book"]["cover_tag"] * np.array([-math.sin(0.4), math.cos(0.4)]))
     assert found["on_table"] and math.dist(found["position"][:2], centre) < 0.002 and abs(found["yaw"] - 0.4) < 0.02
