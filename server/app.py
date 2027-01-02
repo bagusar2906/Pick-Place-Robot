@@ -25,6 +25,7 @@ from .foreman import TooSlow, foreman, lead, read_talk
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .room import Room
+from .spines import MODEL, SpineReader
 from .sort import NoRoom, Tray, share_moves
 from .vision import Vision
 
@@ -169,7 +170,8 @@ async def detect(request):
 
     The view "base" sees the racks and the tables, and also tells where the robot is, if possible as seen from the one named in ?at=. For the
     view "wrist" the query may have the arm's "joints" and the "base" pose, separated by commas. Then the answer tells in which slots the
-    books are or, with the name of a table in ?at=, where on that table."""
+    books are or, with the name of a table in ?at=, where on that table. With ?expect=, the number of a standing book, its position and its yaw, it also
+    tells whether that one is there if its tag cannot be read."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
@@ -182,8 +184,12 @@ async def detect(request):
             tool = translation((*base[:2], 0)) @ rotation((0, 0, 1), base[2]) @ request.app[ROBOT].tcp(np.array(joints))
             if "at" in request.query:
                 return web.json_response({"detections": await asyncio.to_thread(request.app[VISION].read_table, image, tool, request.query["at"])})
-            found, slots = await asyncio.to_thread(request.app[VISION].read_shelves, image, tool)
-            return web.json_response({"detections": found, "slots": slots})
+            expected = None
+            if "expect" in request.query:
+                number, *position, yaw = numbers([float(v) for v in request.query["expect"].split(",")], 5, "expect")
+                expected = int(number), position, yaw
+            found, slots, unclear = await asyncio.to_thread(request.app[VISION].read_shelves, image, tool, expected)
+            return web.json_response({"detections": found, "slots": slots, "unclear": unclear})
         found = await asyncio.to_thread(request.app[VISION].detect, image, view)
     except ValueError as e:
         return error(400, str(e))
@@ -407,7 +413,7 @@ def create_app(state_file=None, run_room=None, ai="none", model=None):
     "none", or "auto" for the first of Gemini, OpenAI and Claude with credentials. `model` is for the first three."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
-    app[VISION] = Vision()
+    app[VISION] = Vision(SpineReader() if MODEL.exists() else None)
     app[FOREMAN] = foreman(ai, model)
     app[CLAUDE] = claude() if ai == "claude" or ai == "auto" and not app[FOREMAN] else None
     if ai != "none":

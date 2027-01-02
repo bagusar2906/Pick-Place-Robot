@@ -209,8 +209,11 @@ async def test_scan(client):
     picture = cv2.imencode(".png", np.full((720, 960), 128, np.uint8))[1].tobytes()
     query = {"view": "wrist", "joints": ",".join(map(str, stages[0]["points"][-1]["q"])), "base": "-0.7,1.62,1.5708"}
     response = await client.post("/api/detect", params=query, data=picture, headers={"Content-Type": "image/png"})
-    assert await response.json() == {"detections": [], "slots": list(range(24, 30))}
-    for bad in ({"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
+    # Grey everywhere is neither a book nor an empty place.
+    assert await response.json() == {"detections": [], "slots": [], "unclear": list(range(24, 30))}
+    expecting = query | {"expect": "7,-0.7,2.4,1,1.5708"}
+    assert (await client.post("/api/detect", params=expecting, data=picture, headers={"Content-Type": "image/png"})).status == 200
+    for bad in ({"expect": "7"}, {"expect": "7,0,0,nan,0"}, {"base": "1,2"}, {"joints": "a"}, {"joints": "1,2,3,4,5,nan"}):
         assert (await client.post("/api/detect", params=query | bad, data=picture, headers={"Content-Type": "image/png"})).status == 400
 
 

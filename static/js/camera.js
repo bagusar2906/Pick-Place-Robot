@@ -27,6 +27,7 @@ class TagCamera {
     this.onPicture = null;  // called when there is a new one on the canvas
     this.detections = [];
     this.slots = [];       // places in the racks that are in the picture of the gripper's camera
+    this.unclear = [];     // those of which the server cannot tell what is in them
     this.query = () => ({});  // what else the server should know about a picture
     this.location = null;  // where the robot is, as far as the base's camera can tell
     this.error = null;
@@ -92,11 +93,13 @@ class TagCamera {
       this.detections = reply.detections;
       this.location = reply.location ?? null;
       this.slots = reply.slots ?? [];
+      this.unclear = reply.unclear ?? [];
       this.error = null;
     } catch (e) {
       this.detections = [];
       this.location = null;
       this.slots = [];
+      this.unclear = [];
       this.error = e.message;
     }
     this.draw();
@@ -126,9 +129,9 @@ class TagCamera {
       context.closePath();
       context.stroke();
     };
-    for (const { name, corners, on_table: onTable } of this.detections) {
-      outline(corners, onTable === false ? '#ffb020' : '#00e07a');
-      if (this.detections.length > 5) continue;  // the names would cover each other
+    for (const { name, corners, on_table: onTable, look } of this.detections) {
+      outline(corners, look ? '#35c2ff' : onTable === false ? '#ffb020' : '#00e07a');
+      if (this.detections.length > 5 && !look) continue;  // the names would cover each other
       const y = corners.reduce((sum, c) => sum + c[1], 0) / 4 * scale + 12;
       const width = context.measureText(name).width + 12;
       const x = Math.min(Math.max(...corners.map((c) => c[0])) * scale + 8, this.canvas.width - width);

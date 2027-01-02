@@ -38,6 +38,7 @@ const makeBooks = (count, { thicknesses }) => Array.from({ length: count }, (_, 
 
 const STOPPED = 0.01;             // m/s, below this a book counts as at rest
 const EDGE = 0.09;                // m, kept between a book's centre and the table's edge
+const PEEL = 5;  // books from which somebody peels the tag
 const MIX = { swaps: 3, moves: 2 };  // what somebody does to the books in the racks
 
 export async function createSimulation(robots, cell) {
@@ -64,6 +65,11 @@ class Book {
   get isOut() { return !this.body.isEnabled(); }
 
   set isOut(value) { this.body.setEnabled(!value); }
+
+  /** Whether the tag on the spine is missing. */
+  get isPeeled() { return Boolean(this.model?.bare.visible); }
+
+  set isPeeled(value) { if (this.model) this.model.bare.visible = value; }
 
   halt() {
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
@@ -138,6 +144,7 @@ class Simulation {
   reset() {
     for (const machine of this.machines) machine.reset();
     for (const book of this.books) book.isOut = false;
+    for (const book of this.books) book.isPeeled = false;
     // Every place in the racks has a book but for as many, anywhere, as lie on the tables.
     const gaps = new Set();
     while (gaps.size < ON_TABLE.length) gaps.add(Math.floor(Math.random() * this.cell.slots.length));
@@ -225,6 +232,14 @@ class Simulation {
   /** Whether book `id` really stands in slot `index`. */
   isIn(index, id) {
     return this.books[id - 1].object.position.distanceTo(this.cell.realSlots[index]) < SEATED;
+  }
+
+  /** Has somebody peel the tags off the spines of some books in the racks. Returns those books. */
+  peel() {
+    const left = this.books.filter((book) => !book.isPeeled && this.slotOf(book) >= 0), peeled = [];
+    while (peeled.length < PEEL && left.length) peeled.push(...left.splice(Math.floor(Math.random() * left.length), 1));
+    for (const book of peeled) book.isPeeled = true;
+    return peeled;
   }
 
   /** Has somebody swap some books in the racks and put others into free places. Returns how many were moved. */

@@ -225,7 +225,7 @@ def test_reads_which_book_is_in_which_slot(vision):
     spine = (np.array(SLOTS[gap].position) - ahead * LENGTH / 2 - tool[:3, 3]) @ tool[:3, :3]
     behind = camera.position + 2.6 * (spine - camera.position)
     tags.append((236, (behind, -left @ tool[:3, :3], np.array([0, 0, 1]) @ tool[:3, :3])))
-    found, slots = vision.read_shelves(photo(camera, tags), tool)
+    found, slots, _ = vision.read_shelves(photo(camera, tags), tool)
     assert "slot" not in next(d for d in found if d["id"] == 236)
     found = [d for d in found if d["id"] != 236]
     assert {d["slot"]: d["id"] for d in found} == {i: book for i, book in books.items() if book}

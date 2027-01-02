@@ -391,8 +391,11 @@ class Planner:
         here = self.robot.tcp(start)
         backing = copy.copy(self)
         backing.books = [book for book in self.books if not self._touches(start, book)]
-        for offset in ((-0.05, 0, 0), (0, 0, 0.06), (-0.1, 0, 0), (-0.2, 0, 0), (-0.3, 0, 0)) if backing.is_free(start, reaching=True) else ():
-            path = backing.straight_path(start, [here, here @ translation(offset)], None)
+        ways = [here @ translation(offset) for offset in ((-0.05, 0, 0), (0, 0, 0.06), (-0.1, 0, 0), (-0.2, 0, 0), (-0.3, 0, 0))]
+        # Between books on a table the only way out may be straight up.
+        ways += [translation((0, 0, up)) @ here for up in (0.05, 0.1, 0.2)]
+        for way in ways if backing.is_free(start, reaching=True) else ():
+            path = backing.straight_path(start, [here, way], None)
             if path and self.is_free(path[-1]):
                 return path
         raise PlanningError("The arm is too close to something. Move it clear by hand, or reset the scene.")

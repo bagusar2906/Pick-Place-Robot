@@ -249,6 +249,8 @@ async function main() {
     ask('run', { kind: 'sort', args: { rack, by }, name: `sort ${rack ? `the ${rack} rack` : 'all racks'}` });
   });
   // Nobody reaches into a rack where an arm is at work, so this waits as well.
+  $('peel').addEventListener('click', () => ask('peel'));
+  $('relabel').addEventListener('click', () => ask('relabel'));
   $('mix').addEventListener('click', () => ask('run', { kind: 'mix', args: {}, name: 'mix up books' }));
   $('ask').addEventListener('submit', (event) => {
     event.preventDefault();
@@ -415,6 +417,7 @@ async function main() {
     showLibrary(team.library);
     $('person').textContent = sim.floor.person ? 'Send them away' : 'Let somebody walk';
     $('clear-floor').disabled = !sim.floor.things.length;
+    $('relabel').disabled = !sim.books.some((book) => book.isPeeled);
     drawings.forEach(({ laser, ghost }, i) => {
       const scanned = sim.floor.scan(robots[i]), { position } = laser.geometry.attributes;
       scanned.forEach(([x, y], k) => position.setXYZ(k, x, y, 0.07));

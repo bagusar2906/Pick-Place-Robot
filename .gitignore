@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 state.json
 state.json.new
+training/
+!tools/training/

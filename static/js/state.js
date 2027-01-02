@@ -61,6 +61,7 @@ export function saveRoom(sim, team) {
     racks: sim.cell.realSides,
     jobs: team.pending,
     books: sim.books.map(({ object: { position, quaternion } }) => round([...position, ...quaternion])),
+    peeled: sim.books.filter((book) => book.isPeeled).map(({ id }) => id),
     things: sim.floor.things.map(({ person, x, y, turn, half, radius, from, to }) => ({ person, x, y, turn, half, radius, from, to })),
     robots: team.workers.map(({ machine, trayed, landmark, moving, taken }) => ({
       pose: round(machine.robot.pose), belief: round(machine.belief), angles: round(machine.robot.angles), grip: machine.robot.grip,
@@ -92,6 +93,7 @@ export function restoreRoom(room, sim, team) {
     books[i].halt();
     books[i].sync();
   });
+  for (const id of room.peeled ?? []) bookWith(id).isPeeled = true;
   for (const thing of room.things) floor.add({ ...thing, waited: 0 });
 
   for (const [map, list] of [[team.shelved, room.shelved], [team.tabled, room.tabled]]) {

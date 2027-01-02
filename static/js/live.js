@@ -76,6 +76,7 @@ function infoOf(team, status, told) {
     status, told, busy: team.busy, stopped: team.job.stopped, said: team.said, selected: team.selected.index,
     choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
     library: team.library.info,
+    peeled: team.sim.books.filter((book) => book.isPeeled).map(({ id }) => id),
     queue: team.queue.map(({ name, kind, book }) => ({ name, kind, book })),
     shelved: [...team.shelved], tabled: [...team.tabled].map(([id, { table, seen }]) => [id, { table, seen }]),
     workers: team.workers.map(({ text, stages, stageAt, trayed, landmark, errand, way, machine }) => ({
@@ -119,6 +120,7 @@ export function show({ robots, books = [], things, people, info }, sim, team) {
   if (!info) return;
   team.library.showInfo(info.library);
   Object.assign(team, { busy: info.busy, job: { stopped: info.stopped }, said: info.said, queue: info.queue, shelved: new Map(info.shelved), tabled: new Map(info.tabled) }, info.choices);
+  for (const book of sim.books) book.isPeeled = Boolean(info.peeled?.includes(book.id));
   info.workers.forEach(({ text, stages, stageAt, trayed, landmark, errand, way, closed, sucking, held, riding }, i) => {
     const worker = team.workers[i], { machine } = worker;
     Object.assign(worker, { text, stages, stageAt, trayed: new Map(trayed), landmark, errand });
