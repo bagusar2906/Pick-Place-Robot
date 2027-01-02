@@ -211,14 +211,7 @@ export class Team {
     this.doing = doing;
     const began = this.sim.time;
     this.busy = true;
-    this.driving = null;
-    this.places.clear();
-    this.reserved.clear();
-    for (const worker of this.workers) {
-      worker.clearStages();
-      worker.say('Looking…');
-      worker.startAfresh();
-    }
+    this.makeReady();
     try {
       const result = await (doing ? JOBS[doing.kind](this, doing.args) : this.doErrands());
       const seconds = Math.round(this.sim.time - began);
@@ -236,6 +229,18 @@ export class Team {
         worker.drawWay();
         worker.say('');
       }
+    }
+  }
+
+  /** Makes the robots ready for something new, wherever they are. */
+  makeReady() {
+    this.driving = null;
+    this.places.clear();
+    this.reserved.clear();
+    for (const worker of this.workers) {
+      worker.clearStages();
+      worker.say('Looking…');
+      worker.startAfresh();
     }
   }
 
@@ -596,31 +601,82 @@ export class Team {
     return moves.length ? `Done. Sorted ${title}, in ${moves.length} ${moves.length === 1 ? 'move' : 'moves'}.` : `Nothing to do. It is sorted already: ${title}.`;
   }
 
-  /** Has the server turn a request in plain words into actions, and carries them out. */
+  /**
+   * Has the server turn a request in plain words into actions, and carries them out. If the answer has a `talk`, somebody clever leads:
+   * the server hears how each of them went, and says what comes next. Resolves to what was done, in words.
+   */
   async fulfil(args) {
-    this.tell('');
-    for (const worker of this.workers) worker.say('Thinking…');
-    if (!args.actions) {
-      Object.assign(args, { done: 0 }, await post('/api/ask', {
-        text: args.text, books: this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) })) }));
-    }
-    const { actions, reply } = args;
-    this.tell(reply);
-    let moved = 0, said = '';
-    for (const { do: what, books, to, by } of actions.slice(args.done)) {
-      if (what === 'drive') await this.drive(to === 'table' ? this.cell.tables[0].name : to);
-      else if (what === 'check') said = await this.takeStock(to === 'racks' ? this.rackNames : [to]);
-      else if (what === 'sort') said = await this.sortBooks(to === 'racks' ? '' : to, by);
-      else {
-        const toTable = to === 'table' || this.cell.isTable(to);
-        moved += await this.moveAll(books.filter((id) => !this.isAt(id, to)), toTable ? to : 'racks', toTable || to === 'racks' ? '' : to);
+    const { job } = this;
+    const consult = async (more) => {
+      for (const worker of this.workers) worker.say('Thinking…');
+      const books = this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) }));
+      const answer = await this.unlessStopped(post('/api/ask', { text: args.text, books, ...more }));
+      if (answer) Object.assign(args, { done: 0, results: [] }, answer);
+    };
+    args.moved ??= 0;
+    this.tell(args.reply ?? '');
+    if (!args.actions) await consult({});
+    let said = '';
+    while (!job.stopped) {
+      const { actions, talk } = args;
+      this.tell(args.reply);
+      for (const action of actions.slice(args.done)) {
+        let result, failed = false;
+        try {
+          result = await this.act(action);
+        } catch (e) {
+          if (!talk) throw e;
+          [result, failed] = [{ said: e.message }, true];
+        }
+        if (job.stopped) return null;
+        if (failed) await this.recover();
+        args.moved += result.moved ?? 0;
+        args.results.push({ call: action.call, said: result.said ?? (action.do === 'move' ? `Done. Moved ${count(result.moved)}.` : 'Done.'), failed });
+        args.done += 1;
+        said = result.said ?? said;
       }
-      if (this.job.stopped) return null;
-      args.done += 1;
+      if (talk && actions.length) {
+        await consult({ talk, results: args.results });
+        continue;
+      }
+      if (talk) return 'Done.';  // the reply tells the rest
+      if (said) return said;
+      if (args.moved) return `Done. Moved ${count(args.moved)}.`;
+      return actions.some((action) => action.do === 'drive') ? 'Done.' : actions.length ? 'Already there.' : 'Ready.';
     }
-    if (said) return said;
-    if (moved) return `Done. Moved ${count(moved)}.`;
-    return actions.some((action) => action.do === 'drive') ? 'Done.' : actions.length ? 'Already there.' : 'Ready.';
+    return null;
+  }
+
+  /** Carries out one action, see server/ask.py. Resolves to { moved, said }: how many books were moved, or what was done in words. */
+  async act({ do: what, books, to, by }) {
+    if (what === 'drive') {
+      await this.drive(to === 'table' ? this.cell.tables[0].name : to);
+      return {};
+    }
+    if (what === 'check') return { said: await this.takeStock(to === 'racks' ? this.rackNames : [to]) };
+    if (what === 'sort') return { said: await this.sortBooks(to === 'racks' ? '' : to, by) };
+    const toTable = to === 'table' || this.cell.isTable(to);
+    return { moved: await this.moveAll(books.filter((id) => !this.isAt(id, to)), toTable ? to : 'racks', toTable || to === 'racks' ? '' : to) };
+  }
+
+  /** After something has failed: puts away what the robots hold, and makes them ready for something else. */
+  async recover() {
+    this.makeReady();
+    if (!this.workers.some(({ machine }) => machine.held)) return;
+    await this.putAway();
+    if (!this.job.stopped) this.makeReady();
+  }
+
+  /** What `promise` resolves to, or null as soon as somebody stops the job. */
+  async unlessStopped(promise) {
+    const { job } = this;
+    let timer;
+    const stopped = new Promise((resolve) => { timer = setInterval(() => { if (job.stopped) resolve(null); }, 100); });
+    try {
+      return await Promise.race([promise, stopped]);
+    } finally {
+      clearInterval(timer);
+    }
   }
 }
 

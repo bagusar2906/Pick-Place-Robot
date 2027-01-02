@@ -1,11 +1,11 @@
 """Turns a request such as "bring me the chess book" into actions for the robot.
 
 Plain requests are understood by the rules here. They only accept a sentence of which they know every word.
-Anything else goes to Claude, if the anthropic package is installed and has credentials, else it is refused.
+Anything else goes to Gemini or Ollama, see foreman.py, or to Claude, if the server has one of them, else it is refused.
 
 An action is {"do": "move", "books": [numbers], "to": place}, {"do": "drive", "to": place}, {"do": "check", "to": place},
-which takes stock, or {"do": "sort", "to": place, "by": "title" or "color"}. A place is "table" for any of them, or the name of a table or a rack,
-for "move" also "racks": any of them, and for "check" and "sort" all of them.
+which takes stock of a rack or a table, or {"do": "sort", "to": place, "by": "title" or "color"}. A place is "table"
+for any of them, or the name of a table or a rack, for "move" also "racks": any of them, and for "check" and "sort" all of them.
 """
 import logging
 import re
@@ -194,7 +194,8 @@ def check(actions, books):
     """Makes sure that the robot can be sent off with these actions. Raises NotUnderstood."""
     numbers = {book["id"] for book in books}
     for action in actions:
-        if action["do"] == "drive" and action["to"] in ("table", *TABLES, *RACK_NAMES) or action["do"] in ("check", "sort") and action["to"] in ("racks", *RACK_NAMES):
+        if action["do"] == "drive" and action["to"] in ("table", *TABLES, *RACK_NAMES) or action["do"] in ("check", "sort") and action["to"] in ("racks", *RACK_NAMES) \
+                or action["do"] == "check" and action["to"] in TABLES:
             continue
         if action["do"] != "move" or action["to"] not in ("table", "racks", *TABLES, *RACK_NAMES) or not action["books"] or not numbers.issuperset(action["books"]):
             raise NotUnderstood(f"That is not something the robot can do. {EXAMPLES}")

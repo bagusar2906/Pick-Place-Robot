@@ -18,9 +18,10 @@ import numpy as np
 from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
-from .ask import RACK_NAMES, NotUnderstood, ask, claude
+from .ask import RACK_NAMES, NotUnderstood, ask, check, claude, describe, understand
 from .cell import SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .floor import find_base, find_things, moved
+from .foreman import foreman, lead, read_talk
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .room import Room
@@ -40,6 +41,7 @@ for extension, mime in {".js": "text/javascript", ".mjs": "text/javascript", ".g
 VISION = web.AppKey("vision", Vision)
 ROBOT = web.AppKey("robot", Robot)
 CLAUDE = web.AppKey("claude", object)
+FOREMAN = web.AppKey("foreman", object)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
 ROOM = web.AppKey("room", Room)
@@ -196,7 +198,8 @@ def read_book(value):
 
 
 async def wish(request):
-    """Turns a request in plain words into actions, see ask.py."""
+    """Turns a request in plain words into actions, see ask.py. If the answer has a "talk", send that back with the "results" of the actions
+    to hear what comes next, until there are no more actions, see foreman.py."""
     try:
         body = await read_json(request)
         text, books = body.get("text"), body.get("books")
@@ -204,11 +207,23 @@ async def wish(request):
             raise ValueError("text must have 1 to 500 characters")
         if not isinstance(books, list) or len(books) > 2 * len(SLOTS):
             raise ValueError(f"books must be a list of at most {2 * len(SLOTS)}")
-        books = [read_book(book) for book in books]
+        books, text, leader = [read_book(book) for book in books], text.strip(), request.app[FOREMAN]
+        talk = read_talk(body["talk"], body.get("results", [])) if "talk" in body else None
+        if talk and not leader:
+            return error(422, "Nobody leads the robots any more, so this request ends here. See --ai.")
     except ValueError as e:
         return error(400, str(e))
     try:
-        answer = await ask(request.app[CLAUDE], text.strip(), books)
+        if talk:
+            answer = await lead(leader, text, books, *talk)
+        elif leader:
+            try:
+                actions = check(understand(text, books), books)
+                answer = {"actions": actions, "reply": describe(actions, books), "by": "rules"}
+            except NotUnderstood:
+                answer = await lead(leader, text, books)
+        else:
+            answer = await ask(request.app[CLAUDE], text, books)
     except NotUnderstood as e:
         return error(422, str(e))
     log.info("Asked for %s (by %s)", answer["actions"], answer["by"])
@@ -383,13 +398,18 @@ async def no_stale_files(request, handler):
     return response
 
 
-def create_app(state_file=None, run_room=None):
+def create_app(state_file=None, run_room=None, ai="none", model=None):
     """The state of the room and the page is kept in `state_file`, or without one only as long as the server runs.
-    With `run_room`, the browser (or None to look for one), host and port, the server also runs the room."""
+    With `run_room`, the browser (or None to look for one), host and port, the server also runs the room.
+    `ai` is who helps with requests that the rules do not understand: "gemini", "ollama", "claude", "none",
+    or "auto" for Gemini or Claude, whichever has credentials. `model` is for the first two."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision()
-    app[CLAUDE] = claude()
+    app[FOREMAN] = foreman(ai, model)
+    app[CLAUDE] = claude() if ai == "claude" or ai == "auto" and not app[FOREMAN] else None
+    if ai != "none":
+        log.info("Requests that the rules do not understand go to %s", app[FOREMAN].name if app[FOREMAN] else "Claude, if it has a sign-in" if app[CLAUDE] else "nobody")
     app[SOCKETS] = {}
     app[STATE_FILE] = state_file
     app[STATE] = read_state(state_file)
@@ -429,10 +449,13 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--state", type=Path, default=STATIC.parent / "state.json", help="where to keep what the room and the page look like")
     parser.add_argument("--browser", help="the Chrome, Edge or Chromium that runs the room, without a window")
+    parser.add_argument("--ai", choices=("auto", "gemini", "ollama", "claude", "none"), default="auto",
+                        help="who helps with requests that the rules do not understand. auto: Gemini with GEMINI_API_KEY, else Claude")
+    parser.add_argument("--model", help="the model of Gemini or Ollama")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
-    web.run_app(create_app(args.state, (args.browser, args.host, args.port)), host=args.host, port=args.port)
+    web.run_app(create_app(args.state, (args.browser, args.host, args.port), args.ai, args.model), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
