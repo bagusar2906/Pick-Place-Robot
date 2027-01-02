@@ -2,7 +2,9 @@
 import { COLORS } from './simulation.js';
 import { Worker, post } from './worker.js';
 
+const MOST_SOLVED = 3;  // books of one job for which it is worth finding out what is wrong
 const FETCH = 5;  // books that one click brings to the table
+const UNDER = 0.15;  // m from a book, within which another one on it may hide it
 const MOST_TOLD = 3;  // errands that failed of which the message at the end tells
 /** What the robots can be asked to do, by name. What a job has to remember to go on after a reload of the page it writes into its `args`. */
 const JOBS = {
@@ -17,6 +19,7 @@ const JOBS = {
     return `${team.titleOf(team.workers[robot])} is at the ${place}${team.cell.isTable(place) ? '' : ' rack'}.`;
   },
   clear: (team) => team.putAway(),
+  trouble: (team, { what }) => team.makeTrouble(what),
   glance: (team, { place, album }) => team.glance(place, album),
 };
 const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
@@ -75,6 +78,16 @@ export class Team {
     return [...[...this.tabled.values()].map(({ seen }) => seen).filter(Boolean), ...rests];
   }
 
+  /** Whether a book that a robot has seen on a table is out of sight now, but not because another one lies there. Then something without a tag may be on it. */
+  isShrouded(id) {
+    const { table, seen, last } = this.tabled.get(id) ?? {};
+    if (!last || seen || this.workers.some(({ machine }) => machine.held?.book.id === id)) return false;
+    return ![...this.tabled.values()].some((other) => other.table === table && other.seen && Math.hypot(other.seen.position[0] - last.position[0], other.seen.position[1] - last.position[1]) < UNDER);
+  }
+
+  /** Where such books are. Nothing should be put there. */
+  hiddenSpots() { return [...this.tabled].filter(([id]) => this.isShrouded(id)).map(([, { last }]) => last); }
+
   /** At the start the robots know which books are on which table, but not where there. */
   listTables() {
     this.tabled.clear();
@@ -118,6 +131,7 @@ export class Team {
 
   reset() {
     this.library?.reset();
+    this.solver?.reset();
     this.sim.reset();
     this.shelved.clear();
     this.unclear.clear();
@@ -191,7 +205,7 @@ export class Team {
   /** The jobs to go on with after a reload: what the robots are doing and what waits. */
   get pending() {
     const open = !this.busy || this.job.stopped ? [] : this.doing ? [this.doing] : this.workers.map(({ errand }) => errand).filter((errand) => errand && !errand.cancelled);
-    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear' && kind !== 'glance').map(({ name, kind, args, book, to, rack, forLibrary }) => ({ name, kind, args, book, to, rack, forLibrary }));
+    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear' && kind !== 'glance' && kind !== 'trouble').map(({ name, kind, args, book, to, rack, forLibrary }) => ({ name, kind, args, book, to, rack, forLibrary }));
   }
 
   /** Goes on with the `jobs` that were `pending`. First the robots put away what they hold. */
@@ -437,6 +451,34 @@ export class Team {
     return `Somebody moved ${count(moved)} in the racks. The ${this.workers.length > 1 ? 'robots do' : 'robot does'} not know that yet.`;
   }
 
+  /** Has somebody cause some trouble, of this kind, and asks for the book that it is about. Resolves to what happened, in words. */
+  async makeTrouble(what) {
+    const { sim } = this;
+    let book, said;
+    if (what === 'swapped') {
+      const pair = sim.swapPair([...this.shelved.values()]);
+      if (!pair) throw new Error('There are not enough books in the racks for that.');
+      [book] = pair;
+      said = `Somebody swapped ${pair[0].title} with another book in the same rack.`;
+      this.send(book.id, this.table || 'table');
+    } else {
+      // The robots have to have seen the table before, to be able to tell a difference.
+      const table = sim.tableFor(what);
+      if (!table) throw new Error(what === 'parcel' ? 'No book lies on a table. Bring some first.' : 'For that a pile of two books has to lie on a table. Bring some first.');
+      await this.together(async (worker) => {
+        worker.isFresh = false;
+        await worker.visit(table);
+      }, [this.workers.find(({ place }) => place === table) ?? this.selected]);
+      if (this.job.stopped) return null;
+      book = what === 'parcel' ? sim.leaveParcel(table) : sim.layCrooked(table);
+      if (!book) throw new Error(`There is no room for that on the ${table}.`);
+      said = what === 'parcel' ? `Somebody left a parcel on ${book.title}, on the ${table}.` : `Somebody dropped ${book.title} on the ${table}, so that it lies crooked.`;
+      this.send(book.id, 'racks');
+    }
+    this.solver?.failed.delete(book.id);  // this is something new
+    return `${said} The robots do not know that. One is to fetch it now.`;
+  }
+
   /** Sends a robot to a parking place. */
   drive(name, robot = this.selected) {
     return this.together(async (worker) => {
@@ -517,7 +559,7 @@ export class Team {
         claims.set(id, worker);
         worker.heading = this.carrierOf(id) ? null : this.rackOf(id);
         try {
-          if (await worker.move(id, load ? 'tray' : to, { rack, dig: dug.has(id) }) === null) return;
+          if (await worker.move(id, load ? 'tray' : to, { rack, dig: dug.has(id), patient: true }) === null) return;
           if (!load) {
             left.delete(id);
             done.add(id);
@@ -542,6 +584,24 @@ export class Team {
       throw new Error(moved ? `Moved ${moved}. ${e.message}` : e.message);
     }
     if (this.job.stopped) return null;
+    // Nothing else will free those that are left.
+    const open = [...left].filter((id) => this.solver?.canHelp(id)).slice(0, MOST_SOLVED);
+    if (open.length) {
+      await this.together(async (worker) => {
+        for (const id of open) {
+          try {
+            if (await worker.move(id, to, { rack }) === null) return;
+            left.delete(id);
+            skipped.delete(id);
+            moved += 1;
+          } catch (e) {
+            if (worker.machine.held) throw e;
+            skipped.set(id, `${this.nameOf(id)}: ${e.message}`);
+          }
+        }
+      }, [this.nearest(open[0])]);
+      if (this.job.stopped) return null;
+    }
     const unseen = [...left].filter((id) => !skipped.has(id)).map((id) => this.nameOf(id));
     if (unseen.length) skipped.set(null, `Not in sight on the tables: ${unseen.join(', ')}. It may be under another book, or in a rack where Take stock finds it.`);
     if (skipped.size) throw new Error(`Moved ${moved}. ${[...skipped.values()].join(' ')}`);
@@ -634,7 +694,7 @@ export class Team {
           if (failed) return;
           this.tell(`Sorting ${title}: ${done} of ${moves.length} moves done.`);
           try {
-            if (await worker.move(move.id, move.slot === null ? 'tray' : 'racks', { slot: move.slot ?? undefined }) === null) return;
+            if (await worker.move(move.id, move.slot === null ? 'tray' : 'racks', { slot: move.slot ?? undefined, patient: true }) === null) return;
           } catch (e) {
             failed = true;
             throw e;

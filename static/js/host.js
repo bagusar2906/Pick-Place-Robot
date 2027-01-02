@@ -2,6 +2,7 @@
 import { loadCell } from './cell.js';
 import { CAMERAS, Reporter, connect } from './live.js';
 import { Questions } from './question.js';
+import { Solver } from './solver.js';
 import { PAINT, furnish } from './room.js';
 import { fits, keepState, loadState, restoreRoom, saveRoom } from './state.js';
 import { createViewer } from './viewer.js';
@@ -23,6 +24,7 @@ async function main() {
   const setStatus = (text, bad = false) => { status = [text, Boolean(bad)]; };
   const { sim, team } = await furnish(viewer, cell, count, () => new OffscreenCanvas(1, 1), { say: setStatus, tell: (text, by = '') => { [told, toldBy] = [text, by]; } });
   const questions = new Questions(sim, team);
+  team.solver = new Solver(sim, team, questions);
   const reporter = new Reporter(sim, team);
   const nameOf = (worker) => team.titleOf(worker).replace('The', 'the');
   const thingWith = (id) => sim.floor.things.find((thing) => thing.id === id);
@@ -67,6 +69,8 @@ async function main() {
     choose: ({ rack, table, isPiling }) => Object.assign(team, { rack, table, isPiling }),
     run: ({ kind, args, name }) => team.run(kind, args, name),
     question: ({ text }) => questions.ask(text),
+    solving: ({ isOn }) => { team.solver.isOn = isOn; },
+    helped: ({ plea, isDone }) => team.solver.answer(plea, isDone),
     send: ({ book, to, rack }) => team.send(book, to, rack),
     cancel({ book }) {
       team.library.drop(book);
@@ -153,7 +157,7 @@ async function main() {
     team.workers.forEach(({ cameras }, robot) => {
       for (const name of CAMERAS) if (isWatched(robot, name)) cameras[name].update(seconds);
     });
-    link.send(reporter.take(status, { told, toldBy, question: questions.info }));
+    link.send(reporter.take(status, { told, toldBy, question: questions.info, solving: team.solver.info }));
   }, false);
 }
 

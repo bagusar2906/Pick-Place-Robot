@@ -171,6 +171,25 @@ Which books stand where comes from the tags, as an AI easily mixes up 30 similar
 This needs `GEMINI_API_KEY`, see above. `--ai openai`, `ollama`, `claude` and `none` keep Gemini out, also here. It uses a model of its own, `gemini-robotics-er-2-preview`,
 since the free tier counts requests for each model. `--question-model` chooses another one. On the free tier Google may use the pictures and questions to improve its products.
 
+## When something goes wrong
+
+The tags tell a robot where its books are, but not that a parcel covers one, or that a book lies crooked. If a robot cannot do its task and a picture may tell why, Gemini
+looks at what the robot's cameras saw (`server/solver.py`). It says in a sentence what is wrong, shows it in the picture, and chooses one step: set another book aside, look at a rack or
+table and correct the list, search all tables, try again, ask somebody for help, or leave the book. If that was not enough it is asked again with the new pictures, up to five times for a book.
+
+The AI only chooses. Every motion goes through the same planning and checks as always. A robot that asks for help shows a card in the 3D view, with **Do it** and **Leave it**. Nobody has to
+be there: after 3 minutes it gives up and goes on with other work.
+
+Three buttons under **When something goes wrong** make such a problem and send a robot into it:
+
+- **Drop a book crooked**: with one edge on another book. That needs a pile of two on a table. The robot can take the lower one out from under it, and the crooked one then drops flat. The arm keeps
+  clear of the crooked book, and if there is no room to stand the lower one up, somebody has to help.
+- **Leave a parcel on a book**: it has no tag, so the robots do not know of it. Somebody has to take it away, as they can only carry books.
+- **Swap two books**: in the same rack, so that the gripper finds the wrong one.
+
+It uses the same model and key as **Ask about the room**, and sends the same things, here without being asked each time. On the free tier Gemini may allow only 20 requests a day
+for this model, and a problem takes one to five. It asks at most 30 times an hour, waits half an hour when a limit is reached, and leaves a book that it gave up on alone for 10 minutes. The switch there turns it off. Without it, or without a key, a robot reports what went wrong and goes on, as before.
+
 ## When AI is at work
 
 A violet sign at the bottom of the 3D view says which AI is at work, what it does, and whether it is an online service or runs on this computer: Gemini, OpenAI, Claude or Ollama, and the
@@ -302,6 +321,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
 | Leading the robots through free-form requests | `server/foreman.py` (Gemini, OpenAI or Ollama) |
 | Questions about the room | `server/question.py` (Gemini), `static/js/question.js` |
+| Solving problems from pictures | `server/solver.py` (Gemini), `static/js/solver.js` |
 | Showing when AI is at work | `server/activity.py`, `static/js/ai.js` |
 | Order of moves for sorting, for one robot or more | `server/sort.py` |
 | Web server | `server/app.py` (aiohttp) |
@@ -380,7 +400,10 @@ such as `{"do": "send", "book": 3, "to": "racks"}` or `{"do": "stop"}`.
 
 `POST /api/question` with `{"text", "books": [{"id", "title", "color", "where"}], "facts": ["..."], "pictures": [{"shows", "reads", "data"}], "may_look"}`, where `data` is a JPEG in base64, returns
 `{"answer", "evidence": [{"picture", "taken", "marks": [{"shows", "box"}]}], "by"}`, or `{"look": place}` if a robot has to go and look first. A `box` is left, top, right and bottom from 0 to 1.
-`GET /api/question/pictures/{picture}` returns a picture of the last answers.
+`GET /api/question/pictures/{picture}` returns a picture of the last answers and problems.
+
+`POST /api/problem` with `{"task", "trouble", "tried": ["..."], "books", "facts", "pictures"}`, the last three as above, returns `{"do", "wrong", "evidence", "by"}`. `do` is `"set_aside"` with a `"book"`,
+`"look_at"` with a `"place"`, `"ask_person"` with `"please"` and `"help"`, `"search_tables"`, `"try_again"` or `"give_up"`. `GET /api/problem` returns `{"by"}`, who can do that, or null.
 
 `POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot", "robot"}]}` that sort a rack, or all without `rack`.
 `books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack

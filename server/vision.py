@@ -122,7 +122,8 @@ class Vision:
                     "size": round(float(np.linalg.norm(pixels - np.roll(pixels, -1, axis=0), axis=1).mean()), 1)}
             book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number), table)
             # It may see the spine of a standing book as well as its top edge, and the top edge of one that lies as well as its cover.
-            if number not in found or book["on_table"] and not found[number]["on_table"]:
+            other = found.get(number)
+            if not other or not other["on_table"] and (book["on_table"] or book["flat"] and not other["flat"]):
                 found[number] = book
         return [found[number] for number in sorted(found)]
 
@@ -276,6 +277,17 @@ class Vision:
         size = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1).mean()
         return points.mean(axis=0)[:2], math.atan2(along[1], along[0]), size / true_size
 
+    def _tilted(self, camera, pixels, cover, thickness):
+        """Centre, direction and height of a book that lies crooked, from the shape of its cover's tag in the picture."""
+        half = COVER_TAG_SIZE / 2
+        corners = np.array([[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]])
+        lens = np.array([[camera.focal, 0, camera.centre[0]], [0, camera.focal, camera.centre[1]], [0, 0, 1]])
+        _, turn, shift = cv2.solvePnP(corners, np.asarray(pixels, float).reshape(4, 1, 2), lens, None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        right, up, out = (camera.axes.T @ cv2.Rodrigues(turn)[0]).T
+        centre = camera.position + camera.axes.T @ shift.ravel() - CELL["book"]["cover_tag"] * up - thickness / 2 * out
+        yaw = math.atan2(right[1], right[0]) + (0 if cover == "front" else math.pi)
+        return centre[:2], math.remainder(yaw, 2 * math.pi), centre[2]
+
     def _locate(self, camera, pixels, cover, thickness, table):
         """The place of a book on a table, from the tag on its top edge or on the cover that is up."""
         bottom = 0.0  # height above the table of what the book is on
@@ -296,6 +308,8 @@ class Vision:
             centre = centre - CELL["book"]["cover_tag"] * np.array([-math.sin(turn), math.cos(turn)])
             yaw = turn if cover == "front" else math.remainder(turn + math.pi, 2 * math.pi)
             z = TABLE["top"] + bottom + thickness / 2
+            if not plausible:
+                centre, yaw, z = self._tilted(camera, pixels, cover, thickness)
         else:
             points = camera.to_plane(pixels, TABLE["top"] + HEIGHT)
             centre, yaw, size = self._measure(camera, pixels, TABLE["top"] + HEIGHT, tag_size(thickness))

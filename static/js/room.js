@@ -28,7 +28,7 @@ export async function furnish(viewer, cell, count, canvasOf, hooks) {
   });
   const marked = [first, ...cell.realSides.map((side) => ({ ...side, side: cell.landmarks.rack })), ...more];
   viewer.scene.add(...await Promise.all(marked.map(async (at, i) => standRack(await makeLandmarks(cell.landmarks, i, at.side), at))));
-  viewer.scene.add(sim.floor.group, makeWalls(cell), ...seatsOf(cell).map(({ x, y }) => {
+  viewer.scene.add(sim.floor.group, sim.parcelGroup, makeWalls(cell), ...seatsOf(cell).map(({ x, y }) => {
     const stool = makeStool(SEAT);
     stool.position.set(x, y, 0);
     return stool;

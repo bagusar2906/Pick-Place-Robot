@@ -26,6 +26,7 @@ from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
 from .question import MODEL as QUESTION_MODEL, Evidence, answer_question, read_question
 from .room import Room
+from .solver import read_problem, solve
 from .spines import MODEL, SpineReader
 from .sort import NoRoom, Tray, share_moves
 from .vision import Vision
@@ -134,6 +135,7 @@ async def plan(request):
         moving = goal is None and rack is None and over is None and ("take" in body or "put" in body or hold is not None)
         put = read_place(body.get("put"), "put") if moving else None
         take = read_place(body.get("take"), "take") if moving and hold is None and grasp is None else None
+        leaning = read_place(body["leaning"], "leaning") if take and "leaning" in body else None
         others = body.get("others", [])
         if not isinstance(others, list) or len(others) > 2 * len(SLOTS):
             raise ValueError(f"others must be a list of at most {2 * len(SLOTS)} places")
@@ -156,7 +158,7 @@ async def plan(request):
         if grasp:
             return *planner.put_away(joints, np.reshape(grasp, (4, 4), "F"), put, thickness), None
         if take:
-            return planner.move_book(joints, take, put)
+            return planner.move_book(joints, take, put, leaning)
         return (planner.place_book(joints, hold, put) if put else planner.go_home(joints)), put, None
 
     try:
@@ -243,6 +245,25 @@ async def wish(request):
         return error(422, str(e))
     log.info("Asked for %s (by %s)", answer["actions"], answer["by"])
     return web.json_response(answer)
+
+
+async def problem(request):
+    """Finds out from pictures why a robot could not do its task, and what to do about it, see solver.py."""
+    try:
+        task, trouble, tried, books, facts, pictures = read_problem(await read_json(request))
+    except ValueError as e:
+        return error(400, str(e))
+    client = request.app[EYES]
+    try:
+        with request.app[ROOM].ai.using(client.name, "Looking at what went wrong") if client else contextlib.nullcontext():
+            return web.json_response(await solve(client, task, trouble, tried, books, facts, pictures, request.app[EVIDENCE]))
+    except NotUnderstood as e:
+        return error(422, str(e))
+
+
+async def solver(request):
+    """Who could do that, or null."""
+    return web.json_response({"by": request.app[EYES] and request.app[EYES].name})
 
 
 async def question(request):
@@ -474,6 +495,8 @@ def create_app(state_file=None, run_room=None, ai="none", model=None, question_m
         web.post("/api/detect", detect),
         web.post("/api/ask", wish),
         web.post("/api/question", question),
+        web.post("/api/problem", problem),
+        web.get("/api/problem", solver),
         web.get(r"/api/question/pictures/{number:\d{1,9}}", evidence),
         web.post("/api/sort", sort),
         web.get("/api/state", state),

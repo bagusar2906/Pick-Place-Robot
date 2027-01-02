@@ -5,7 +5,7 @@ const MOST_LOOKS = 3;      // places to look at for one question
 const MOST_PICTURES = 20;  // the newest count
 const VIEWS = { wrist: 'gripper', base: 'base' };
 
-const encode = async (blob) => {
+export const encode = async (blob) => {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let text = '';
   for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
@@ -82,8 +82,11 @@ export class Questions {
   /** What the server read in a picture, in words. */
   wordsFor(reads) {
     const { slots } = this.team.cell;
-    return reads.filter(({ id }) => this.team.bookOf(id)).slice(0, 40).map(({ id, slot, look }) => (
-      `${this.team.bookOf(id).title}${slot === undefined ? '' : ` (shelf ${slots[slot].shelf}, place ${slots[slot].place})`}${look ? ' [no tag on its spine could be read, known by title and colour]' : ''}`)).join('; ').slice(0, 2000);
+    const howIs = ({ slot, flat, on_table: isGood, on_pile: isHigh }) => (
+      slot !== undefined ? ` (shelf ${slots[slot].shelf}, place ${slots[slot].place})` : isGood === undefined ? ''
+        : isGood ? flat ? isHigh ? ' (lies flat on another book)' : ' (lies flat)' : ' (stands)' : ' (neither stands nor lies flat)');
+    return reads.filter(({ id }) => this.team.bookOf(id)).slice(0, 40).map(({ id, look, ...how }) => (
+      `${this.team.bookOf(id).title}${howIs(how)}${look ? ' [no tag on its spine could be read, known by title and colour]' : ''}`)).join('; ').slice(0, 2000);
   }
 
   titleOf(place) { return this.team.cell.isTable(place) ? place : `${place} rack`; }

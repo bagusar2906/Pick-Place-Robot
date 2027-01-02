@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { SCAN } from './floor.js';
 
 const PILE_LIFT = 0.002;
+const MOST_PLACES = 12;   // to try for a book. Finding out that one is in the way takes the server about 0.15 s
 const SPOT_GAP = 0.17;   // m between a free spot on a table and the next book
 const PILE_GAP = 0.22;   // the same for a new pile
 const SAME_PILE = 0.12;  // m between the middles of two books in one pile, at most
@@ -21,6 +22,7 @@ const LONG = 1.2;        // m that the robot drives straight without checking by
 const RAY = Math.cos(Math.PI / 180);  // of the angle between two directions in which the scanner measures
 const MEMORY = 30;       // s for which the robot minds what it saw on a drive but cannot see from where it is now
 const PATIENCE = 20;     // s to wait for something to get out of the way
+const MOST_GLIMPSES = 8;  // pictures
 const GLANCE = 0.3;      // s between looks at whether the other robot has made room
 const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [3, 4, 2, 5, 1, 6];  // the easiest to see come first
 export const DRAWN = 1;  // layer of what is drawn for the user only. The robots' cameras do not see it
@@ -33,6 +35,9 @@ const spotOf = ({ position: [x, y] }) => ({ x, y });
 const describe = ({ rack, shelf, place: at }) => `${rack} rack, shelf ${shelf}, place ${at}`;
 const titleOf = (name) => (name.endsWith('table') ? name : `${name} rack`);
 
+/** An error of which a picture may tell more, see solver.js. */
+const problem = (message, more) => Object.assign(new Error(message), { isVisual: true, ...more });
+
 export async function post(url, body) {
   const response = await fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -40,7 +45,7 @@ export async function post(url, body) {
   const reply = await response.json().catch(() => ({}));
   if (response.ok) return reply;
   const error = new Error(reply.error ?? `The server failed (${response.status}).`);
-  throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things, slow: reply.slow });
+  throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things, slow: reply.slow, isVisual: Boolean(reply.target) });
 }
 
 /** Whether a point on the floor belongs to the racks, the walls or the tables of the map. */
@@ -76,7 +81,9 @@ export class Worker {
     this.trayed.clear();
     this.steady = null;    // where it has parked and not driven since. Then the arm need not fold in between
     this.isFresh = false;  // whether it has seen all of the table there as it is now
+    this.leaning = null;   // the book that lies crooked on the one that it is to take away from under it
     this.over = null;      // the table it is looking at
+    this.glimpses = [];    // its last pictures of where it is, should something go wrong: { shows, picture, reads }
     this.album = null;     // where it puts copies of what its gripper's camera sees, if somebody wants them
     this.expected = null;  // the book that should be in front of the gripper: its number, where it is, and how it is turned
     this.landmark = null;  // the table or rack by which it last found its place
@@ -114,6 +121,7 @@ export class Worker {
   leave() {
     this.steady = null;
     this.isFresh = false;
+    this.glimpses = [];
   }
 
   /** Whether it is on its way, with the arm folded. It checks its place by the tags before the arm works again. */
@@ -127,6 +135,11 @@ export class Worker {
 
   async look(camera) {
     const seen = await camera.look();
+    if (this.team.solver?.isOn && camera === this.cameras.wrist) {
+      const shows = this.over ? `${this.over} from above` : this.expected ? `in front of the gripper, where ${this.team.bookOf(this.expected[0])?.title} should be` : `shelves of the ${this.place} rack`;
+      this.glimpses.push({ shows, picture: camera.copy(), reads: seen });
+      if (this.glimpses.length > MOST_GLIMPSES) this.glimpses.shift();
+    }
     if (this.album && camera === this.cameras.wrist) this.album.push({ picture: camera.copy(), reads: seen });
     if (camera.error) throw new Error(camera.error);
     return seen;
@@ -441,7 +454,7 @@ export class Worker {
         trouble = e;
       }
       // With a book in the gripper it waits on, since it could do nothing else with its hand full. There is always Stop.
-      if (waited > PATIENCE && !this.machine.held) throw new Error(trouble?.message ?? 'Something stays in the way of the robot.');
+      if (waited > PATIENCE && !this.machine.held) throw problem(trouble?.message ?? 'Something stays in the way of the robot.');
       if (!trouble) continue;
       this.say(`${trouble.message} Waiting for it to go away…`);
       // It may be the other robot, which then has to drive first.
@@ -469,7 +482,7 @@ export class Worker {
       const x = goal.x - APPROACH * Math.cos(goal.turn), y = goal.y - APPROACH * Math.sin(goal.turn);
       at = null;
       for (let looks = 0; at !== name; looks++) {
-        if (looks === 9) throw new Error(`The camera on the base does not find the tags of the ${title}.`);
+        if (looks === 9) throw problem(`The camera on the base does not find the tags of the ${title}.`);
         if (looks) this.say(`Looking around for the tags of the ${title}…`);
         if (!await this.driveTo([x, y, goal.turn + looks * Math.PI / 4], seen)) return false;
         at = await this.findPlace(name);
@@ -497,6 +510,7 @@ export class Worker {
     if (this.stopped) return team.seenOnTables();
     this.showStages(stages);
     const found = new Map();
+    this.glimpses = [];
     this.over = table;
     try {
       for (let i = 0; i < stages.length; i++) {
@@ -526,13 +540,15 @@ export class Worker {
   }
 
   /** Looks for book `id` on the tables, first where the list has it: there also under others, if it is to `dig`. Resolves to false if stopped. */
-  async search(id, dig) {
-    const { team } = this, first = team.rackOf(id);
+  async search(id, dig, everywhere) {
+    const { team } = this, first = team.rackOf(id), canAsk = !everywhere && team.solver?.canHelp(id);
     const order = this.cell.tables.map(({ name }) => name).sort((a, b) => (b === first) - (a === first));
     for (const name of order) {
       if (!await this.visit(name)) return false;
       if (dig && name === first && !team.tabled.get(id)?.seen?.on_table && !await this.uncover(id)) return false;
       if (team.tabled.get(id)?.seen) break;
+      // Instead of looking everywhere it can find out what there is to see where the book was.
+      if (canAsk && name === first && team.isShrouded(id)) throw problem(`${team.nameOf(id)} is not in sight on the ${name}, where it lay before.`, { unseen: true });
     }
     return true;
   }
@@ -549,6 +565,7 @@ export class Worker {
       if (!await this.visit(table)) return false;
       const { seen: own, last } = team.tabled.get(id) ?? {};
       if (own?.on_table) return true;
+      if (team.isShrouded(id)) return true;  // it is not under a book
       // Its edge may be in sight under the others. Then where it seems to be is only roughly right.
       const near = own ?? last;
       const covers = team.seenOnTables().filter((d) => d.table === table && d.flat && d.on_table && d.on_pile && !searched.some((at) => distance(at, d) < SAME_PILE));
@@ -594,7 +611,7 @@ export class Worker {
         if (!e.noMotion || this.machine.held) throw e;  // otherwise try the next book
       }
     }
-    throw Object.assign(new Error(`There is no free place on the ${table}.`), { noMotion: true });
+    throw problem(`The arm cannot stand that book up, and there is nothing on the ${table} that it could lay down to make room.`, { noMotion: true });
   }
 
   /** Free slots, best first: a rack where no other robot works, the emptiest one, then the shelves and places that are easiest to see. */
@@ -609,7 +626,8 @@ export class Worker {
   }
 
   /** Puts places on the tables in order: first where the robot is, last where the other one is. Only those on the table `only`, if given, else none where people read. */
-  byTable(places, only) {
+  byTable(all, only) {
+    const hidden = this.team.hiddenSpots(), places = all.filter((spot) => hidden.every((at) => distance(spot, at) > PILE_GAP));
     const cost = ({ table }) => (table === this.place ? 0 : this.isTaken(table) ? 2 : 1);
     return places.filter(({ table }) => (only ? table === only : !this.cell.isForReading(table))).sort((a, b) => cost(a) - cost(b));
   }
@@ -638,7 +656,7 @@ export class Worker {
 
   /** The first of `targets` for which `plan` finds a motion: { target, stages, hold }. */
   async firstPossible(targets, plan) {
-    for (const left = targets.slice(0, 6); ;) {
+    for (const left = targets.slice(0, MOST_PLACES); ;) {
       const target = left.shift();
       try {
         return { target, ...await plan(target) };
@@ -686,7 +704,10 @@ export class Worker {
     if (!targets.length) throw new Error(`There is no free place for ${name} any more.`);
     this.say(`Planning for ${name}…`);
     let others = this.othersThan(id, seen);
-    let { target, stages, hold, flat } = await this.firstPossible(targets, (at) => this.requestPlan({ take, put: toPut(at), others }));
+    const crooked = take.flat && seen.find((book) => book.id !== null && book.id === this.leaning && book.flat);
+    if (crooked) others = this.othersThan(id, seen.filter((book) => book !== crooked));
+    const leaning = crooked ? { leaning: placeOf(crooked) } : {};
+    let { target, stages, hold, flat } = await this.firstPossible(targets, (at) => this.requestPlan({ take, put: toPut(at), others, ...leaning }));
     if (this.stopped) return null;
     reserve(target);
     this.showStages(stages);
@@ -703,7 +724,7 @@ export class Worker {
         forget();
         const other = ahead[0] ? `${team.nameOf(ahead[0].id)} instead of ${name}` : `no book where ${name} should be`;
         await this.goHome(seen);
-        throw new Error(`The gripper's camera sees ${other}. Take stock to correct the list.`);
+        throw problem(`The gripper's camera sees ${other}. Take stock to correct the list.`);
       }
     }
     if (take.flat) this.taken = take;
@@ -714,7 +735,7 @@ export class Worker {
     if (!machine.held) {
       this.isFresh = false;
       await this.goHome(seen);
-      throw new Error(`The gripper could not get hold of ${name}.`);
+      throw problem(`The gripper could not get hold of ${name}.`);
     }
     forget();
     this.moving = id;
@@ -756,7 +777,7 @@ export class Worker {
     }
     const placed = !byFingers || (await this.check(id, target)).isThere;
     if (placed) enlist();
-    if (!placed) throw new Error(`The gripper's camera does not see ${name} where it was put down.`);
+    if (!placed) throw problem(`The gripper's camera does not see ${name} where it was put down.`);
     return target;
   }
 
@@ -766,7 +787,7 @@ export class Worker {
    * the robot has its gripper free to look at the table first. Unless told not to `dig`, it looks for the book under others too.
    * Resolves to where it is now, or null if stopped.
    */
-  async move(id, to, { rack = this.team.rack, slot: only, dig = true } = {}) {
+  async moveOnce(id, to, { rack = this.team.rack, slot: only, dig = true, everywhere = false } = {}) {
     const { team } = this;
     const name = team.nameOf(id), piling = team.isPiling;
     const toTable = to !== 'racks' && to !== 'tray', goal = this.cell.isTable(to) ? to : '';
@@ -778,7 +799,7 @@ export class Worker {
     };
     const full = to === 'tray' ? 'The tray is full.' : rack ? `The ${rack} rack is full.` : 'The racks are full.';
     if (!toTable && !room().length) throw new Error(full);
-    if (!team.isStored(id) && !await this.search(id, dig)) return null;
+    if (!team.isStored(id) && !await this.search(id, dig, everywhere)) return null;
     for (let moves = 0; moves < 7; moves++) {
       const seen = await this.survey();
       if (this.stopped) return null;
@@ -786,8 +807,8 @@ export class Worker {
       const others = seen.filter((d) => d.id !== id);
       const book = team.isStored(id) ? null : seen.find((d) => d.id === id);
       if (book !== null) {
-        if (!book) throw Object.assign(new Error(`${name} is not in sight on the tables${dig ? `, nor under the books on the ${team.rackOf(id)}. Take stock finds it if it is in a rack` : ''}.`), { unseen: true });
-        if (!book.on_table) throw new Error(`${name} is neither standing nor lying flat on a table.`);
+        if (!book) throw Object.assign(new Error(`${name} is not in sight on the tables${dig ? `, nor under the books on the ${team.rackOf(id)}. Take stock finds it if it is in a rack` : ''}.`), { unseen: true, isVisual: true });
+        if (!book.on_table) throw problem(`${name} is neither standing nor lying flat on a table.`);
         if (toTable && Boolean(book.flat) === piling && (!goal || book.table === goal)) return book.table;
       }
       const isMoving = book && goal && book.table !== goal;  // to another table
@@ -813,6 +834,30 @@ export class Worker {
       if (to === 'tray' && target.tray !== undefined) return 'the tray';
     }
     throw new Error(`${name} did not end up where it should.`);
+  }
+
+  /** Like `moveOnce`. If something is wrong there, it has somebody clever look at it, and tries again. Unless `patient`, that is also if the arm just does not get there, or the book is not in sight. */
+  async move(id, to, { patient = false, ...options } = {}) {
+    const { solver } = this.team;
+    let found = null;
+    for (;;) {
+      try {
+        const where = await this.moveOnce(id, to, { ...options, everywhere: found?.everywhere });
+        if (found) solver.close(found, where === null ? 'stopped' : 'solved');
+        return where;
+      } catch (e) {
+        const canWait = patient && (e.noMotion || e.unseen) && !found;
+        if (!e.isVisual || canWait || this.machine.held || this.stopped || !(found || solver?.canHelp(id))) {
+          if (found) solver.close(found, this.stopped ? 'stopped' : 'failed');
+          throw e;
+        }
+        found ??= solver.open(id, to, e);
+        if (await solver.help(this, found, e) === 'again') continue;
+        solver.close(found, this.stopped ? 'stopped' : 'failed');
+        if (this.stopped) return null;
+        throw found.steps.length ? new Error(`${e.message} ${found.steps.at(-1).wrong}`) : e;
+      }
+    }
   }
 
   /** Puts the book it holds on its tray, or if that is full into a rack, wherever the arm is with it. One at the suction cup it puts on the table. */

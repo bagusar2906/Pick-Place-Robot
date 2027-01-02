@@ -1,7 +1,7 @@
 // The page: shows the room that the server runs, see host.js, and passes on what somebody wants of it.
 import * as THREE from 'three';
 import { loadCell, makeHighlight, makeOutline, standRack } from './cell.js';
-import { showAi, showAnswer, showBy } from './ai.js';
+import { showAi, showAnswer, showBy, showSolving } from './ai.js';
 import { CAMERAS, connect, show as showFrame } from './live.js';
 import { PAINT, furnish } from './room.js';
 import { keepState, loadState } from './state.js';
@@ -265,6 +265,13 @@ async function main() {
     const text = $('question').value.trim();
     if (text) ask('question', { text });
   });
+  $('solving').addEventListener('change', () => {
+    ask('solving', { isOn: $('solving').checked });
+    $('solving').blur();  // from here on it shows what the room says
+  });
+  for (const button of document.querySelectorAll('[data-trouble]')) {
+    button.addEventListener('click', () => ask('run', { kind: 'trouble', args: { what: button.dataset.trouble }, name: button.textContent.toLowerCase() }));
+  }
   $('stop').addEventListener('click', () => ask('stop'));
   $('library').addEventListener('change', () => {
     team.library.isOpen = $('library').checked;  // until the room says so itself
@@ -515,6 +522,7 @@ async function main() {
     if ($('said').textContent !== frame.info.told) $('said').textContent = frame.info.told;
     showBy($('said-by'), frame.info.told && frame.info.toldBy);
     showAnswer(frame.info.question);
+    showSolving(frame.info.solving, (plea, isDone) => ask('helped', { plea, isDone }));
     showChoices(frame.info.choices);
     if (frame.info.selected !== chosen) select(team.workers[chosen = frame.info.selected]);
   };

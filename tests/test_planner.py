@@ -501,6 +501,28 @@ def test_side_table_to_the_tray_and_back(planner):
     onto_tray_and_back(planner, on_side_table(SPOTS[3]), TRAY_SLOTS[1], [], PARKING["side table"])
 
 
+@pytest.mark.parametrize("way", [1, -1])
+def test_takes_a_book_from_under_the_edge_of_another(planner, way):
+    top, thickness = TABLE["top"], 0.04
+    x, y, yaw = 0.72 * math.cos(0.5), 0.72 * math.sin(0.5), 0.5
+    take = Place((x, y, top + thickness / 2), yaw, flat="front", thickness=thickness)
+    put = Place((0.76, 0, MIDDLE[2]), 0, thickness=thickness)
+    leaning = Place((x + 0.11 * way * math.cos(yaw), y + 0.11 * way * math.sin(yaw), top + thickness * 1.5), yaw, flat="back", thickness=thickness)
+    with pytest.raises(PlanningError, match="too close"):
+        Planner(planner.robot, [leaning]).move_book(HOME, take, put)
+    stages, _, _ = planner.move_book(HOME, take, put, leaning)
+    assert [stage["name"] for stage in stages][:3] == ["approach", "reach", "lift"]
+    # The arm itself never touches the other book, nor where that one drops.
+    box, fallen = book_box(leaning), book_box(replace(leaning, position=(*leaning.position[:2], top + thickness / 2)))
+    for stage in stages:
+        for point in stage["points"]:
+            frames = planner.robot.link_frames(np.array(point["q"]))
+            arm = np.hstack([frame[:3, :3] @ points + frame[:3, 3:] for frame, points in zip(frames, planner.robot.surfaces)])
+            assert not fallen.hit_by(arm) and (stage["name"] not in ("approach", "reach", "lift") or not box.hit_by(arm))
+    with pytest.raises(PlanningError):
+        planner.move_book(HOME, replace(take, flat=None, position=MIDDLE), put, leaning)
+
+
 def test_gets_out_from_between_books_on_a_table():
     """A robot stood still like this, with the gripper beside one book and another one where backing out ends."""
     books = [

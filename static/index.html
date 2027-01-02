@@ -29,6 +29,15 @@
       </figure>
     </div>
     <div id="ai" role="status" hidden></div>
+    <div id="plea" role="alertdialog" aria-labelledby="plea-who" hidden>
+      <strong id="plea-who"></strong>
+      <p></p>
+      <div class="evidence"></div>
+      <div class="row">
+        <button id="plea-done" class="primary">Do it</button>
+        <button id="plea-skip">Leave it</button>
+      </div>
+    </div>
     <div id="shelf-tip" role="tooltip" hidden><strong></strong><span></span></div>
     <button id="toggle-panel" aria-expanded="true" aria-controls="panel">Hide panel</button>
     <button id="stop-here" class="primary" hidden>Stop</button>
@@ -67,6 +76,19 @@
           <p class="ai-by"></p>
         </div>
         <p class="hint" id="question-hint">The answer comes from what the robots' cameras see now. If none of them sees the place, a robot goes there to look.</p>
+      </details>
+
+      <details open data-fold="solving">
+        <summary><h2>When something goes wrong <span class="ai-badge" data-helper="sees"></span></h2></summary>
+        <p class="hint">The AI looks at the robot's pictures, says what is wrong and chooses what to do. The robots still check every motion themselves.</p>
+        <label class="check"><input id="solving" type="checkbox" role="switch" checked> Let the AI look at problems</label>
+        <p class="hint" style="margin:10px 0 0">Make a problem, and send a robot into it:</p>
+        <div class="row stock">
+          <button data-trouble="crooked">Drop a book crooked</button>
+          <button data-trouble="parcel">Leave a parcel on a book</button>
+          <button data-trouble="swapped">Swap two books</button>
+        </div>
+        <ul id="cases" aria-live="polite"></ul>
       </details>
 
       <details open data-fold="library">

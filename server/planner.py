@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .cell import CELL, GRIP, LENGTH, HEIGHT, MAIN_TABLE, PARKING, RACKS, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, Box, book_box, parking_for, pile_below, table_at, to_base
+from .cell import CELL, GRIP, LENGTH, HEIGHT, MAIN_TABLE, PARKING, TABLE, RACKS, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, Box, book_box, parking_for, pile_below, table_at, to_base
 from .drive import drive, robot_at
 from .floor import obstacle
 from .kinematics import Robot, rotation, translation
@@ -132,6 +132,7 @@ class Planner:
     """
 
     clearance = CLEARANCE
+    leaning = None  # box of a book that rests on the one to take. That one may touch it, the arm may not
     touched = None  # the book the empty gripper takes or has just let go: it may touch it but not run into it
 
     def __init__(self, robot=None, obstacles=(), base=PARKING[MAIN_TABLE]):
@@ -214,6 +215,8 @@ class Planner:
         if points[2].min() < FLOOR or self.table.hit_by(points, margin):
             return False
         if any(box.hit_by(points, margin) for box in (self.boards if reaching else self.blocks)):
+            return False
+        if self.leaning and self.leaning.hit_by(np.hstack([*parts[1:5], hands]), margin):
             return False
         return not TRAY_BOX.hit_by(points, margin) and not self.hits_book(parts[1:], margin)
 
@@ -507,7 +510,7 @@ class Planner:
         pose[:3, 3] = eye - pose[:3, :3] @ WRIST_CAMERA.position
         return pose
 
-    def move_book(self, joints, take, put):
+    def move_book(self, joints, take, put, leaning=None):
         """Plans every stage of moving a book from Place `take`, where the robot is parked, to Place `put`.
 
         The fingers move standing books. If the book lies flat at either end, the suction cup holds it by
@@ -516,6 +519,8 @@ class Planner:
         If `put` is at another parking place the stages end with the book in the folded arm, and `hold` is what
         place_book needs to go on from there. Where exactly the robot will stand is only known after the drive,
         so here it is only made sure that the book could be put there from the middle of the parking place.
+        `leaning` is the Place of a book that lies crooked, with an edge on the one to take. It slides off as that one is lifted,
+        and then lies on the table.
         The tray is always at hand, so to or from there the robot has to be parked at the other place.
         """
         put = replace(put, thickness=take.thickness)
@@ -540,6 +545,14 @@ class Planner:
         taken = book_box(take)
         taking = self.with_books(pile_below(take), taken)
         approaching = self.with_books([*pile_below(take), taken])
+        if leaning:
+            if not take.flat or not leaning.flat or leaning.rack or leaning.tray:
+                raise PlanningError("Only on a book that lies on a table another one can lean.", "take")
+            leaning = leaning.seen_from(self.base)
+            taking.leaning = book_box(leaning)
+            approaching = approaching.with_books([taking.leaning])
+            self = self.with_books([book_box(replace(leaning, position=(*leaning.position[:2], TABLE["top"] + leaning.thickness / 2)))])
+            there = self if stays else there
         # The book must end up the right way up, so it is held the same way at both ends.
         grips = [(hold, target, into, out) for holds, target in options for hold in holds
                  for into, out in taking._ways(take, start, hold, True)]
@@ -641,8 +654,8 @@ class Planner:
         """Why there is no way to `place`, as an exception."""
         target, what = ("take", "book") if taking else ("put", "place for the book")
         alone = copy.copy(self)
-        alone.books, alone.touched = [], book_box(place)
-        if self.books and any(True for hold in holds for _ in alone._ways(place, start, hold, taking)):
+        alone.books, alone.touched, alone.leaning = [], book_box(place), None
+        if (self.books or self.leaning) and any(True for hold in holds for _ in alone._ways(place, start, hold, taking)):
             return PlanningError(f"Another book is too close to the {what} for the gripper to fit.", target)
         side = ", or not from the spine side" if holds[0].actions[0] == "close" else ""
         return PlanningError(f"The arm cannot reach the {what}{side}.", target)

@@ -17,7 +17,7 @@ PLACES = [*TABLES, *(rack.name for rack in RACKS)]
 MOST_PICTURES = 24
 MOST_EVIDENCE = 3   # pictures for one answer
 MOST_MARKS = 12     # boxes in them
-MOST_KEPT = 12      # pictures of answers
+MOST_KEPT = 30      # pictures of answers
 MOST_FACTS = 60
 THINKING = "low"    # somebody waits for the answer
 NEEDS_GEMINI = "Questions about the room need Gemini, as it can look at pictures. Start the server with GEMINI_API_KEY."
@@ -52,9 +52,15 @@ TOOLS = [
 
 def read_question(body):
     """(text, books, facts, pictures, whether a robot may look) from what the room sent. Raises ValueError."""
-    text, books, facts, pictures = (body.get(key) for key in ("text", "books", "facts", "pictures"))
+    text = body.get("text")
     if not isinstance(text, str) or not 0 < len(text.strip()) <= 500:
         raise ValueError("text must have 1 to 500 characters")
+    return text.strip(), *read_room(body), body.get("may_look") is True
+
+
+def read_room(body):
+    """(books, facts, pictures) from what the room sent. Raises ValueError."""
+    books, facts, pictures = (body.get(key) for key in ("books", "facts", "pictures"))
     if not isinstance(books, list) or len(books) > 500 or any(
             not isinstance(book, dict) or type(book.get("id")) is not int or any(not isinstance(book.get(key), str) or len(book[key]) > 80 for key in ("title", "color", "where"))
             for book in books):
@@ -75,7 +81,7 @@ def read_question(body):
         if not data.startswith(b"\xff\xd8"):
             raise ValueError("the pictures must be JPEG")
         read.append((picture["shows"], picture.get("reads", ""), data))
-    return text.strip(), books, facts, read, body.get("may_look") is True
+    return books, facts, read
 
 
 class Evidence:
@@ -100,14 +106,36 @@ def _box(value):
     return [left, top, right, bottom] if right - left > 0.005 and bottom - top > 0.005 else None
 
 
+def content_of(books, facts, pictures):
+    """What the robots know and see, for Gemini."""
+    listing = "\n".join(["id | title | colour | where", *(f"{book['id']} | {book['title']} | {book['color']} | {book['where']}" for book in books)])
+    content = [{"type": "text", "text": f"<books>\n{listing}\n</books>\n\n<room>\n{chr(10).join(facts)}\n</room>"}]
+    for number, (shows, reads, data) in enumerate(pictures, 1):
+        content += [{"type": "text", "text": f"Picture {number}: {shows}" + (f"\nThe robot read there: {reads}" if reads else "")},
+                    {"type": "image", "mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}]
+    return content
+
+
+def show_evidence(named, pictures, evidence):
+    """What goes to the page of the pictures that were `named`: [{"picture", "taken", "marks": [{"shows", "box"}]}]."""
+    shown = {}  # number of a picture -> what goes to the page
+    for item in named[:MOST_MARKS]:
+        number = item.get("picture") if isinstance(item, dict) else None
+        if type(number) is not int or not 0 < number <= len(pictures) or number not in shown and len(shown) == MOST_EVIDENCE:
+            continue
+        if number not in shown:
+            taken, _, data = pictures[number - 1]
+            shown[number] = {"picture": evidence.keep(data), "taken": taken, "marks": []}
+        shows = item.get("shows")
+        shown[number]["marks"].append({"shows": shows[:200] if isinstance(shows, str) else "", "box": _box(item.get("box"))})
+    return list(shown.values())
+
+
 async def answer_question(client, text, books, facts, pictures, may_look, evidence):
     """{"look": place}, or {"answer", "evidence": [{"picture", "taken", "marks": [{"shows", "box"}]}], "by"}. Raises NotUnderstood."""
     if client is None:
         raise NotUnderstood(NEEDS_GEMINI)
-    listing = "\n".join(["id | title | colour | where", *(f"{book['id']} | {book['title']} | {book['color']} | {book['where']}" for book in books)])
-    content = [{"type": "text", "text": f"<books>\n{listing}\n</books>\n\n<room>\n{chr(10).join(facts)}\n</room>"}]
-    for number, (shows, reads, data) in enumerate(pictures, 1):
-        content += [{"type": "text", "text": f"Picture {number}: {shows}" + (f"\nThe robot read there: {reads}" if reads else "")}, {"type": "image", "mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}]
+    content = content_of(books, facts, pictures)
     content.append({"type": "text", "text": f"<question>\n{text}\n</question>" + ("" if may_look else "\nNo robot can look now. Answer with what you have.")})
     found = await client.answer([{"type": "user_input", "content": content}], SYSTEM, TOOLS if may_look else TOOLS[1:], THINKING)
     calls = {step.get("name"): step.get("arguments") for step in reversed(found) if step["type"] == "function_call" and isinstance(step.get("arguments"), dict)}
@@ -120,15 +148,5 @@ async def answer_question(client, text, books, facts, pictures, may_look, eviden
     said = values.get("text") if isinstance(values.get("text"), str) else _text(found)
     if not said.strip():
         raise NotUnderstood(f"{client.name} did not answer that.")
-    shown = {}  # number of a picture -> what goes to the page
     named = values.get("evidence") if isinstance(values.get("evidence"), list) else []
-    for item in named[:MOST_MARKS]:
-        number = item.get("picture") if isinstance(item, dict) else None
-        if type(number) is not int or not 0 < number <= len(pictures) or number not in shown and len(shown) == MOST_EVIDENCE:
-            continue
-        if number not in shown:
-            taken, _, data = pictures[number - 1]
-            shown[number] = {"picture": evidence.keep(data), "taken": taken, "marks": []}
-        shows = item.get("shows")
-        shown[number]["marks"].append({"shows": shows[:200] if isinstance(shows, str) else "", "box": _box(item.get("box"))})
-    return {"answer": said.strip(), "evidence": list(shown.values()), "by": client.name}
+    return {"answer": said.strip(), "evidence": show_evidence(named, pictures, evidence), "by": client.name}

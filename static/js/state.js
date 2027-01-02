@@ -62,6 +62,7 @@ export function saveRoom(sim, team) {
     jobs: team.pending,
     books: sim.books.map(({ object: { position, quaternion } }) => round([...position, ...quaternion])),
     peeled: sim.books.filter((book) => book.isPeeled).map(({ id }) => id),
+    parcels: sim.parcels.map(({ object: { position, quaternion } }) => round([...position, ...quaternion])),
     things: sim.floor.things.map(({ person, x, y, turn, half, radius, from, to }) => ({ person, x, y, turn, half, radius, from, to })),
     robots: team.workers.map(({ machine, trayed, landmark, moving, taken }) => ({
       pose: round(machine.robot.pose), belief: round(machine.belief), angles: round(machine.robot.angles), grip: machine.robot.grip,
@@ -73,6 +74,7 @@ export function saveRoom(sim, team) {
     selected: team.selected.index,
     choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
     library: team.library.save(),
+    solving: team.solver?.isOn ?? true,
     shelved: [...team.shelved],
     tabled: [...team.tabled],
   };
@@ -94,6 +96,8 @@ export function restoreRoom(room, sim, team) {
     books[i].sync();
   });
   for (const id of room.peeled ?? []) bookWith(id).isPeeled = true;
+  for (const parcel of room.parcels ?? []) sim.addParcel(parcel);
+  if (team.solver) team.solver.isOn = room.solving ?? true;
   for (const thing of room.things) floor.add({ ...thing, waited: 0 });
 
   for (const [map, list] of [[team.shelved, room.shelved], [team.tabled, room.tabled]]) {

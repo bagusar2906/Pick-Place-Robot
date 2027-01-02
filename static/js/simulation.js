@@ -39,6 +39,9 @@ const makeBooks = (count, { thicknesses }) => Array.from({ length: count }, (_, 
 const STOPPED = 0.01;             // m/s, below this a book counts as at rest
 const EDGE = 0.09;                // m, kept between a book's centre and the table's edge
 const PEEL = 5;  // books from which somebody peels the tag
+const PARCEL = { half: [0.13, 0.1, 0.05], color: 0xb98a55 };  // m, lying on a table
+const ROOMY = 0.27;      // m between such a place and the middle of the next book
+const OVERLAP = 0.04;  // m that a crooked book lies on another one
 const MIX = { swaps: 3, moves: 2 };  // what somebody does to the books in the racks
 
 export async function createSimulation(robots, cell) {
@@ -93,6 +96,8 @@ class Book {
     return up > 0.99 ? 'back' : up < -0.99 ? 'front' : null;
   }
 
+  get stands() { return new THREE.Vector3(0, 0, 1).applyQuaternion(this.object.quaternion).z > 0.99; }
+
   get atRest() { return new THREE.Vector3().copy(this.body.linvel()).length() < STOPPED; }
 }
 
@@ -130,6 +135,8 @@ class Simulation {
       return new Book(info, body);
     });
 
+    this.parcels = [];                      // { object, body } of things on the tables that are no books
+    this.parcelGroup = new THREE.Group();
     this.machines = robots.map((robot, i) => new Machine(this, robot, i));
     this.reset();
   }
@@ -144,6 +151,7 @@ class Simulation {
   }
 
   reset() {
+    this.removeParcels();
     for (const machine of this.machines) machine.reset();
     for (const book of this.books) book.isOut = false;
     for (const book of this.books) book.isPeeled = false;
@@ -170,6 +178,7 @@ class Simulation {
   /** Whether another book lies on this one. */
   isCovered(book) {
     const { x, y, z } = book.object.position;
+    if (this.parcels.some(({ object: { position } }) => position.z > z && Math.hypot(position.x - x, position.y - y) < 0.2)) return true;
     return book.flat !== null && this.books.some(({ object: { position } }) => (
       position.z > z + 0.02 && position.z < z + 0.15 && Math.hypot(position.x - x, position.y - y) < 0.12));
   }
@@ -216,6 +225,7 @@ class Simulation {
       y: THREE.MathUtils.clamp(c * dy - s * dx, table.y[0] + EDGE, table.y[1] - EDGE),
       z: table.top + (flat ? book.thickness : height) / 2, turn: turn - at.turn, flat,
     });
+    if (this.parcels.some(({ object: { position } }) => Math.hypot(position.x - place.x, position.y - place.y) < 0.28)) return null;
     const inTheWay = (spot) => this.books.filter((other) => {
       const { position } = other.object;
       return other !== book && !other.isOut && position.z > table.top && position.z < table.top + 0.3
@@ -262,6 +272,126 @@ class Simulation {
     return moved;
   }
 
+  // --- trouble --------------------------------------------------------------------
+  // What a robot cannot know by the tags, see solver.js.
+
+  /** The books that lie on the table `name` with nothing on them, and how many are below each: [{ book, below }]. */
+  pileTops(name) {
+    const lying = this.books.filter((book) => !book.isOut && book.flat && !this.isHeld(book) && !this.isRiding(book)
+      && book.object.position.z > this.cell.table.top && book.object.position.z < this.cell.table.top + 0.3 && this.cell.tableAt(book.object.position) === name);
+    return lying.filter((book) => !this.isCovered(book)).map((book) => {
+      const { x, y, z } = book.object.position;
+      const under = lying.filter(({ object: { position } }) => position.z < z - 0.02 && Math.hypot(position.x - x, position.y - y) < 0.12);
+      return { book, under };
+    });
+  }
+
+  /** The first table, but not one for reading, where such trouble can be made. */
+  tableFor(what) {
+    const least = what === 'parcel' ? 0 : 1;
+    return this.cell.tables.map(({ name }) => name).find((name) => !this.cell.isForReading(name) && this.pileTops(name).some(({ under }) => under.length >= least));
+  }
+
+  addParcel([x, y, z, ...turn]) {
+    const [a, b, c] = PARCEL.half, object = new THREE.Group();
+    object.add(new THREE.Mesh(new THREE.BoxGeometry(2 * a, 2 * b, 2 * c), new THREE.MeshStandardMaterial({ color: PARCEL.color, roughness: 0.9 })),
+      new THREE.Mesh(new THREE.BoxGeometry(2 * a + 0.001, 0.04, 2 * c + 0.001), new THREE.MeshStandardMaterial({ color: 0xe3d3ae, roughness: 0.5 })));
+    object.position.set(x, y, z);
+    object.quaternion.set(...turn);
+    const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z).setRotation(object.quaternion));
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(a, b, c).setFriction(0.7).setMass(0.5), body);
+    this.parcels.push({ object, body });
+    this.parcelGroup.add(object);
+  }
+
+  removeParcels(isGone = () => true) {
+    for (const parcel of this.parcels.filter(isGone)) {
+      this.parcelGroup.remove(parcel.object);
+      this.world.removeRigidBody(parcel.body);
+    }
+    this.parcels = this.parcels.filter((parcel) => parcel.object.parent);
+  }
+
+  /** Has somebody put a parcel on a pile on the table `name`. Returns the book it covers. */
+  leaveParcel(name) {
+    const { book } = this.pileTops(name).sort((a, b) => a.under.length - b.under.length)[0] ?? {};
+    if (!book) return null;
+    const { x, y, z } = book.object.position, turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), book.turn + Math.PI / 2 + 0.15);
+    this.addParcel([x, y, z + book.thickness / 2 + PARCEL.half[2] + 0.001, ...turn]);
+    return book;
+  }
+
+  /** Has somebody take the top book of a pile on the table `name`, and drop it with one edge on the rest. Returns that book, or null if there is no room. */
+  layCrooked(name) {
+    // Better where there is still room to stand the lower one up: otherwise the robot needs a person.
+    return this.leanBook(name, true) ?? this.leanBook(name, false);
+  }
+
+  leanBook(name, isRoomy) {
+    const { table, book: { length, height } } = this.cell, at = this.cell.tables.find((one) => one.name === name);
+    const c = Math.cos(at.turn), s = Math.sin(at.turn), parking = this.cell.parking.find((one) => one.name === name);
+    const farOff = (spot) => Math.abs(Math.hypot(spot.x - parking.x, spot.y - parking.y) - this.cell.piles.radius);
+    for (const { book, under } of this.pileTops(name).filter((top) => top.under.length).sort((a, b) => a.under.length - b.under.length || b.under[0].thickness - a.under[0].thickness)) {
+      const low = under.reduce((a, b) => (b.object.position.z > a.object.position.z ? b : a)), { x, y, z } = low.object.position;
+      const rise = z + low.thickness / 2 - table.top, foot = new THREE.Vector3(0, 0, -1).applyQuaternion(low.object.quaternion);
+      // Beside it or at its foot. At the head it would hide the tag. First where the arm gets to best.
+      const ways = [[low.turn, length], [low.turn + Math.PI, length], [Math.atan2(foot.y, foot.x), height]].map(([turn, size]) => {
+        const tilt = Math.asin(Math.min(rise / (size - OVERLAP), 0.9)), off = size / 2 - OVERLAP + size / 2 * Math.cos(tilt);
+        return { turn, tilt, spot: { x: x + off * Math.cos(turn), y: y + off * Math.sin(turn) } };
+      }).sort((a, b) => farOff(a.spot) - farOff(b.spot));
+      for (const { turn, tilt, spot } of ways) {
+        const dx = spot.x - at.x, dy = spot.y - at.y, u = c * dx + s * dy, v = c * dy - s * dx;
+        if (u < table.x[0] + 0.08 || u > table.x[1] - 0.08 || v < table.y[0] + EDGE || v > table.y[1] - EDGE) continue;
+        const isFree = this.books.every((other) => other === book || under.includes(other) || other.isOut
+          || Math.abs(other.object.position.z - table.top) > 0.3 || Math.hypot(other.object.position.x - spot.x, other.object.position.y - spot.y) > height);
+        if (!isFree) continue;
+        const spots = [spot, ...this.books.filter((other) => other !== book && !other.isOut && Math.abs(other.object.position.z - table.top) < 0.3).map((other) => other.object.position)];
+        if (isRoomy && !this.cell.spots.some((free) => free.table === name && spots.every((one) => Math.hypot(one.x - free.x, one.y - free.y) > ROOMY))) continue;
+        // Lying as before, but with the end over the other book higher.
+        const lie = new THREE.Quaternion().setFromEuler(new THREE.Euler(book.flat === 'front' ? -Math.PI / 2 : Math.PI / 2, 0, low.turn, 'ZYX'));
+        const lean = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(-Math.sin(turn), Math.cos(turn), 0), tilt);
+        book.body.setTranslation({ x: spot.x, y: spot.y, z: table.top + rise / 2 + book.thickness / 2 / Math.cos(tilt) + 0.008 }, true);
+        book.body.setRotation(lean.multiply(lie), true);
+        book.halt();
+        book.sync();
+        return book;
+      }
+    }
+    return null;
+  }
+
+  /** Swaps one of the books `ids` in a rack with another one there. Returns both, or null. */
+  swapPair(ids) {
+    const places = ids.map((id) => ({ book: this.books[id - 1], slot: this.slotOf(this.books[id - 1]) })).filter(({ slot }) => slot >= 0).sort(() => Math.random() - 0.5);
+    for (const a of places) {
+      const b = places.find((other) => other !== a && this.cell.slots[other.slot].rack === this.cell.slots[a.slot].rack);
+      if (!b) continue;
+      a.book.moveTo(this.cell.realSlots[b.slot]);
+      b.book.moveTo(this.cell.realSlots[a.slot]);
+      return [a.book, b.book];
+    }
+    return null;
+  }
+
+  /** Somebody does what a robot asked for, see HELP in server/solver.py. Returns what they did, in words, or '' if there was nothing to do. */
+  lendHand(help, name, book) {
+    const isHere = ({ object }) => this.cell.tableAt(object.position) === name;
+    if (help === 'clear_floor' && this.floor.things.length) {
+      this.floor.clear();
+      return 'cleared the floor';
+    }
+    if (help === 'take_away' && this.parcels.some(isHere)) {
+      this.removeParcels(isHere);
+      return 'took it away';
+    }
+    if (help === 'lay_flat') {
+      const { z } = book.object.position, { top } = this.cell.table;
+      const isLoose = !book.isOut && !this.isHeld(book) && !this.isRiding(book) && !this.isCovered(book) && isHere(book) && z > top && z < top + 0.3;
+      if (isLoose && this.layDown(book, name)) return 'laid it down in another place';
+    }
+    return '';
+  }
+
   // --- stepping -------------------------------------------------------------------
 
   step() {
@@ -269,6 +399,10 @@ class Simulation {
     this.time += STEP;
     for (const machine of this.machines) machine.step();
     this.world.step();
+    for (const { object, body } of this.parcels) {
+      object.position.copy(body.translation());
+      object.quaternion.copy(body.rotation());
+    }
     for (const book of this.books) if (!book.body.isSleeping() || this.isRiding(book)) book.sync();
   }
 

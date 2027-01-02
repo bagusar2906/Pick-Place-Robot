@@ -1,7 +1,7 @@
 // How the room gets from the browser that runs it to the pages that show it.
 //
 // room -> pages   {"type": "room", "map", "racks", "robots"}   what it is made of
-//                 {"type": "frame", "robots", "books", "things", "people", "info"}   where everything is. All but the robots only if they have changed
+//                 {"type": "frame", "robots", "books", "parcels", "things", "people", "info"}   where everything is. All but the robots only if they have changed
 //                 binary: the number of a robot, that of a camera in CAMERAS, and a JPEG picture
 // page -> room    {"do", ...}, see host.js
 // server          {"type": "host", "up", "trouble"}   whether there is a room
@@ -43,7 +43,7 @@ export class Reporter {
   /** The next frame has everything in it. */
   startAfresh() {
     this.books = this.sim.books.map(() => null);
-    this.things = this.people = this.info = null;
+    this.parcels = this.things = this.people = this.info = null;
     this.frames = 0;
   }
 
@@ -59,6 +59,8 @@ export class Reporter {
       books.push([i, ...round(now)]);
     });
     if (books.length) frame.books = books;
+    const parcels = sim.parcels.map(({ object: { position, quaternion } }) => round([...position, ...quaternion])), lying = JSON.stringify(parcels);
+    if (lying !== this.parcels) [frame.parcels, this.parcels] = [parcels, lying];
     const things = sim.floor.things.map(({ id, person, x, y, turn, half, radius }) => ({ id, person, x, y, turn, half, radius }));
     const text = JSON.stringify(things);
     if (text !== this.things) [frame.things, this.things] = [things, text];
@@ -89,7 +91,7 @@ function infoOf(team, status, words) {
 }
 
 /** Shows a frame in a room that does not run itself. */
-export function show({ robots, books = [], things, people, info }, sim, team) {
+export function show({ robots, books = [], parcels, things, people, info }, sim, team) {
   const { cell, floor } = sim, bookWith = (id) => sim.books[id - 1];
   robots.forEach(({ pose, belief, angles, grip }, i) => {
     const { machine } = team.workers[i], { robot } = machine;
@@ -104,6 +106,10 @@ export function show({ robots, books = [], things, people, info }, sim, team) {
     object.position.set(x, y, z);
     object.quaternion.set(...turn);
     object.updateMatrixWorld();
+  }
+  if (parcels) {
+    sim.removeParcels();
+    for (const parcel of parcels) sim.addParcel(parcel);
   }
   if (things) {
     for (const thing of [...floor.things]) if (!things.some(({ id }) => id === thing.id)) floor.remove(thing);

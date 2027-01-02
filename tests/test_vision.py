@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from server.cell import CELL, HEIGHT, LANDMARKS, LENGTH, PARKING, SLOTS, SPOTS, TABLE, Place, tag_size, thickness_of, to_base
+from server.kinematics import rotation
 from server.planner import HOME, Planner
 from server.vision import COVER_TAG_SIZE, DICTIONARY, Vision
 
@@ -137,6 +138,21 @@ def test_reads_the_tag_of_any_thickness(see, number):
 def test_notices_a_book_at_an_impossible_height(see):
     (found,) = see([(301, flat(0.75, 0, 0, TABLE["top"] + 0.045 + 0.015))])
     assert not found["on_table"]
+
+
+@pytest.mark.parametrize("flat, block, side", [("front", 300, 1), ("back", 600, -1)])
+@pytest.mark.parametrize("tilt", [-25, 25])
+@pytest.mark.parametrize("x, y, yaw", [(0.63, -0.35, -0.5), (0.72, 0.3, 2.0)])
+def test_measures_where_a_crooked_book_is(see, flat, block, side, tilt, x, y, yaw):
+    place = Place((x, y, TABLE["top"] + 0.05), yaw, flat=flat)
+    book = place.pose()
+    book[:3, :3] = book[:3, :3] @ rotation((0, 0, 1), math.radians(tilt))[:3, :3]  # one long edge is higher
+    out = -side * book[:3, 1]
+    tag = book[:3, 3] + CELL["book"]["cover_tag"] * book[:3, 2] + thickness_of(3) / 2 * out
+    edge = book[:3, 3] + HEIGHT / 2 * book[:3, 2]  # this tag is in sight as well, and tells less
+    (found,) = see([(3, (edge, book[:3, 0], -book[:3, 1])), (block + 3, (tag, side * book[:3, 0], book[:3, 2]))])
+    assert not found["on_table"] and found["flat"] == flat
+    assert math.dist(found["position"], place.position) < 0.015 and abs(math.remainder(found["yaw"] - yaw, 2 * math.pi)) < math.radians(8)
 
 
 def test_empty_table(see):
