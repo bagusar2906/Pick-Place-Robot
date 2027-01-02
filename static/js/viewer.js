@@ -49,13 +49,14 @@ export function createViewer(container, { eye, target, extent, light = [-0.9, 0.
 
   return {
     renderer, scene, camera, controls, canvas: renderer.domElement,
-    /** Calls update(seconds since the last frame) and draws, every frame. */
-    start(update) {
+    /** Calls update(seconds since the last frame) and draws, unless `isShown` is false, every frame. */
+    start(update, isShown = true) {
       let last = performance.now();
       renderer.setAnimationLoop(() => {
         const now = performance.now();
         update(Math.min((now - last) / 1000, 0.1));
         last = now;
+        if (!isShown) return;
         controls.update();
         renderer.render(scene, camera);
       });

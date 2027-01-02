@@ -14,7 +14,7 @@ const any = (list) => list[Math.floor(Math.random() * list.length)];
 
 export class Floor {
   constructor(robots, cell) {
-    Object.assign(this, { robots, cell, things: [], time: 0 });
+    Object.assign(this, { robots, cell, things: [], time: 0, count: 0 });
     this.scans = new Map();          // robot -> { time, points } of its latest scan
     this.group = new THREE.Group();  // the models of the things
     /** What the scanner can see of the racks and of the tables' legs, as line pieces [x, y, dx, dy]. */
@@ -35,6 +35,7 @@ export class Floor {
   }
 
   add(thing) {
+    thing.id ??= ++this.count;
     thing.object = (thing.person ? makePerson : makeBox)();
     thing.object.userData.thing = thing;
     this.things.push(thing);
@@ -104,9 +105,14 @@ export class Floor {
     }
     person.waited = 0;
     person.turn = Math.atan2(dy, dx);
-    person.walked = (person.walked ?? 0) + way;
+    this.walk(person, nextX, nextY);
+  }
+
+  /** Moves a person there on their legs. */
+  walk(person, x, y) {
+    person.walked = (person.walked ?? 0) + Math.hypot(x - person.x, y - person.y);
     for (const [i, leg] of person.object.userData.legs.entries()) leg.rotation.y = (i ? 0.45 : -0.45) * Math.sin(person.walked * 7);
-    this.place(person, nextX, nextY);
+    this.place(person, x, y);
   }
 
   /** What the scanner of a robot sees: points [x, y] in its own frame. Good for `fresh` seconds. */

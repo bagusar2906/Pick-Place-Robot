@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from server.app import create_app
+from server.app import ROOM, create_app
 
 ON_TABLE = {"position": [0.76, 0, 0.705], "yaw": 0.1}
 PLAN = {"joints": [0.762, -1.102, -1.481, 2.583, -0.809, 0], "take": ON_TABLE, "put": {"slot": 10}}
@@ -17,7 +17,7 @@ async def client(aiohttp_client):
 
 
 async def test_pages_and_script_types(client):
-    for path in ("/", "/messaging"):
+    for path in ("/", "/messaging", "/room"):
         assert (await client.get(path)).status == 200
     for path in ("js/main.js", "vendor/rapier/rapier.mjs"):
         response = await client.get(f"/static/{path}")
@@ -29,7 +29,7 @@ async def test_keeps_the_state_of_the_page(aiohttp_client, tmp_path):
     client = await aiohttp_client(create_app(file))
     assert await (await client.get("/api/state")).json() == {}
     for part in ({"room": {"books": [1]}}, {"page": {"folded": []}}, {"room": {"books": [2]}}):
-        assert (await client.post("/api/state", json=part)).status == 200
+        assert (await client.post("/api/state", json=part, params={"key": client.app[ROOM].key})).status == 200
     kept = {"room": {"books": [2]}, "page": {"folded": []}}
     assert await (await client.get("/api/state")).json() == kept
     after_restart = await aiohttp_client(create_app(file))
@@ -37,6 +37,8 @@ async def test_keeps_the_state_of_the_page(aiohttp_client, tmp_path):
     for bad in ({}, {"other": {}}, {"room": 3}, {"room": {}, "other": {}}):
         assert (await client.post("/api/state", json=bad)).status == 400
     assert (await client.post("/api/state", data='{"room": {}}')).status == 400
+    for key in ({}, {"key": "guess"}):  # a page that does not run the room
+        assert (await client.post("/api/state", json={"room": {}}, params=key)).status == 403
     assert await (await client.get("/api/state")).json() == kept
 
 

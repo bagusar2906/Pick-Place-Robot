@@ -7,7 +7,7 @@ import pytest
 
 from server.cell import Box, CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, from_table, parking_for, thickness_of
 from server.drive import BASE, OBSTACLES, ROBOT_ROOM, are_close, drive, find_way, robot_at
-from server.kinematics import Robot, level_pose, translation
+from server.kinematics import Robot, level_pose, rotation, translation
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
 from server.vision import VIEWS, Vision
 
@@ -254,6 +254,60 @@ def test_piles_both_ways(planner, level, flat, angle):
         suck = planner.robot.tcp(next(s for s in stages if s["gripper"] == "suck")["points"][-1]["q"])
         hold = min(cup_holds(flat, take.thickness), key=lambda h: np.abs(take.pose() @ h.tool - suck).max())
         check(planner, stages, other, take, put, hold.book)
+
+
+def stops(stages, step=4):
+    """Joint angles at which the robot might be interrupted while it holds the book."""
+    names = [s["name"] for s in stages]
+    held = stages[names.index("reach") + 1:names.index("retreat") if "retreat" in names else None]
+    return [p["q"] for s in held for p in (*s["points"][::step], s["points"][-1])]
+
+
+@pytest.mark.parametrize("take, put", [(SPOTS[2], TRAY_SLOTS[1]), (TRAY_SLOTS[1], SPOTS[2])])
+def test_puts_a_book_away_wherever_it_was_interrupted(planner, take, put):
+    beside = [replace(SPOTS[0], thickness=0.03), TRAY_SLOTS[3]]
+    aware = Planner(planner.robot, beside)
+    stages, _, _ = aware.move_book(HOME, take, put)
+    close = planner.robot.tcp(next(s for s in stages if s["gripper"] == "close")["points"][-1]["q"])
+    hold = min(finger_holds(), key=lambda h: np.abs(take.pose() @ h.tool - close).max())
+    for q in stops(stages):
+        away, _ = aware.put_away(q, np.linalg.inv(hold.tool), TRAY_SLOTS[0])
+        assert np.allclose(away[0]["points"][0]["q"], q, atol=1e-5)
+        check(planner, away, beside, put=TRAY_SLOTS[0], book=hold.book, holding=True)
+
+
+def test_puts_a_book_away_from_between_others_in_a_rack(planner):
+    index = 2 * 6 + 2
+    others = [slot for i, slot in enumerate(SLOTS[:30]) if i != index]
+    there = Planner(planner.robot, others, PARKING["left"])
+    stages, _, _ = there.move_book(HOME, SLOTS[index], TRAY_SLOTS[0])
+    close = next(s for s in stages if s["gripper"] == "close")["points"][-1]["q"]
+    hold = min(finger_holds(), key=lambda h: np.abs(SLOTS[index].seen_from(PARKING["left"]).pose() @ h.tool - planner.robot.tcp(close)).max())
+    for q in stops(stages):
+        away, _ = there.put_away(q, np.linalg.inv(hold.tool), TRAY_SLOTS[1])
+        assert [s["name"] for s in away if s["name"] != "lift"] == ["carry", "lower", "retreat", "home"]
+        folded, _ = there.put_away(q, np.linalg.inv(hold.tool))
+        assert np.allclose(folded[-1]["points"][-1]["q"], HOME)
+
+
+@pytest.mark.parametrize("flat", ["front", "back"])
+def test_puts_a_book_away_from_the_cup(planner, flat):
+    below = piled(1, flat)
+    lying = piled(2, flat)
+    aware = Planner(planner.robot, [below])
+    stages, _, _ = aware.move_book(HOME, lying, SPOTS[2])
+    suck = planner.robot.tcp(next(s for s in stages if s["gripper"] == "suck")["points"][-1]["q"])
+    hold = min(cup_holds(flat), key=lambda h: np.abs(lying.pose() @ h.tool - suck).max())
+    for q in stops(stages, 8):
+        away, put = aware.put_away(q, np.linalg.inv(hold.tool), SPOTS[3])
+        assert [s["name"] for s in away if s["name"] != "lift"] == ["carry", "stand", "retreat", "home"] and put.flat is None
+    away, put = aware.put_away(q, np.linalg.inv(hold.tool), piled(1, "any", 29))
+    assert away[-3]["name"] == "lay" and put.flat == flat
+    with pytest.raises(PlanningError, match="has to stand") as e:
+        aware.put_away(q, np.linalg.inv(hold.tool), TRAY_SLOTS[0])
+    assert e.value.target == "put"
+    with pytest.raises(PlanningError, match="held in a way"):
+        aware.put_away(q, np.linalg.inv(finger_holds()[0].tool @ rotation((0, 0, 1), 1.5)), SPOTS[3])
 
 
 @pytest.mark.parametrize("flat", ["front", "back"])

@@ -60,6 +60,7 @@ export class Worker {
     this.trayed = new Map();  // its list of what is on its tray: place on the tray -> book id
     this.text = '';           // what it is doing
     this.plans = new THREE.Group();  // the way it means to drive, and what it drives around
+    this.way = null;                 // what is drawn there, see drawWay
     this.isOnMap = mapOf(this.cell);
     machine.isBlocked = (poses) => this.isBlocked(poses);
     machine.onStage = (index) => { this.stageAt = this.shown + this.firstStage + index; };
@@ -78,6 +79,7 @@ export class Worker {
     this.heading = null;   // the one where the book is that it is about to take
     this.errand = null;    // the one it does, see team.js
     this.moving = null;    // the book that it has taken off the lists, until it is on them again
+    this.taken = null;     // where on a table it took a lying book, until that table is looked at again. There may be more below
     this.isHolding = false;  // whether it only waits for somebody to take the book out of its gripper
     this.queued = false;   // whether it waits for the other one to have driven
     this.clearStages();
@@ -91,7 +93,7 @@ export class Worker {
       this.machine.setGripper(false);
       this.machine.setSuction(false);
     }
-    this.plans.clear();
+    this.drawWay();
     this.leave();
     this.settle();
   }
@@ -308,6 +310,12 @@ export class Worker {
   }
 
   showWay(stages, things) {
+    this.drawWay({ drives: stages.filter(({ points }) => points[0].base).map(({ points }) => points.map(({ base }) => base)), things });
+  }
+
+  /** Draws the ways of `drives`, lists of [x, y, heading], and the `things` it drives around. Without any it only wipes the old ones off. */
+  drawWay(way = { drives: [], things: [] }) {
+    const { drives, things } = this.way = way;
     this.plans.clear();
     const line = (points, color) => {
       const drawn = new THREE.Line(
@@ -315,7 +323,7 @@ export class Worker {
       drawn.layers.set(DRAWN);
       this.plans.add(drawn);
     };
-    for (const { points } of stages) if (points[0].base) line(points.map(({ base }) => base), this.color);
+    for (const drive of drives) line(drive, this.color);
     for (const { centre, yaw, half } of things) {
       const c = Math.cos(yaw), s = Math.sin(yaw), a = half[0] + 0.03, b = half[1] + 0.03;
       line([[-a, -b], [a, -b], [a, b], [-a, b], [-a, -b]].map(([u, v]) => [centre[0] + c * u - s * v, centre[1] + s * u + c * v]), 0xffb020);
@@ -657,6 +665,7 @@ export class Worker {
         throw new Error(`The gripper's camera sees ${other}. Take stock to correct the list.`);
       }
     }
+    if (take.flat) this.taken = take;
     if (!await this.play(stages, grip, grip + 1)) {
       if (machine.held) forget();
       return null;
@@ -763,6 +772,54 @@ export class Worker {
       if (to === 'tray' && target.tray !== undefined) return 'the tray';
     }
     throw new Error(`${name} did not end up where it should.`);
+  }
+
+  /** Puts the book it holds on its tray, or if that is full into a rack, wherever the arm is with it. One at the suction cup it puts on the table. */
+  async putAway() {
+    const { team, machine, cell } = this, { book: { id, thickness }, pose } = machine.held;
+    const name = team.nameOf(id), grasp = pose.elements.map((v) => Math.round(v * 1e6) / 1e6), seen = team.seenOnTables().filter((book) => book.id !== id);
+    const plan = (put) => this.requestPlan({ grasp, thickness, put: put && { ...put, thickness }, others: this.othersThan(id, seen) });
+    this.clearStages();
+    this.say(`Planning for ${name}…`);
+    let choices = this.freeTray().map(({ tray }) => ({ put: { tray } }));
+    if (machine.sucking) {
+      const table = this.place ?? cell.tableAt({ x: machine.belief[0], y: machine.belief[1] });
+      choices = [
+        ...this.standingPlaces(seen, true, table).slice(0, 6).map((spot) => ({ put: place(spot), spot })),
+        ...this.lyingPlaces(seen, thickness, table).slice(0, 6).map((spot) => ({ put: { ...place(spot), flat: 'any' }, spot }))];
+    } else if (!choices.length) {
+      const [slot] = this.freeSlots();
+      if (!slot) throw new Error(`There is no place for ${name} any more.`);
+      const { stages } = await plan();
+      this.showStages(stages);
+      if (this.stopped || !await this.play(stages) || !await this.park(slot.rack, seen)) return;
+      this.steady = slot.rack;
+      choices = this.freeSlots(slot.rack).slice(0, 6).map(({ i }) => ({ put: { slot: i } }));
+    }
+    for (const { put, spot } of choices) {
+      let stages, flat;
+      try {
+        ({ stages, flat } = await plan(put));
+      } catch (e) {
+        if (!e.noMotion) throw e;
+        continue;  // try the next place
+      }
+      if (this.stopped) return;
+      this.showStages(stages);
+      this.say(`Putting ${name} away.`);
+      this.moving = id;
+      this.isFresh = false;
+      await this.play(stages, 0, stages.findIndex((stage) => stage.name === 'retreat') + 1);
+      if (!machine.held) {
+        team.forget(id);
+        if (put.tray !== undefined) this.trayed.set(put.tray, id);
+        else if (put.slot !== undefined) team.shelved.set(put.slot, id);
+        else team.tabled.set(id, { table: spot.table, seen: { id, position: put.position, yaw: put.yaw, flat: flat ?? null, thickness, table: spot.table, on_table: true } });
+      }
+      this.moving = null;
+      return;
+    }
+    throw new Error(`There is no place where the arm can put ${name} down.`);
   }
 
   /** Looks at the table `name`, or passes the gripper's camera along the shelves of that rack, and corrects the list of books. Resolves to false if stopped. */

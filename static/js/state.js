@@ -1,4 +1,4 @@
-// What outlives a reload of the page: where everything in the room is, what the robots know, and how the page is laid out.
+// What outlives a restart of the room or a reload of the page: where everything is, what the robots know and do, and how the page is laid out.
 // The server keeps it, see /api/state.
 import * as THREE from 'three';
 import RAPIER from 'rapier';
@@ -25,8 +25,9 @@ export async function loadState() {
   }
 }
 
-/** Saves what the functions `parts` return, { room, page }, whenever it has changed. */
-export function keepState(parts) {
+/** Saves what the functions `parts` return, { room, page }, whenever it has changed. It takes the `key` of the room to save that. */
+export function keepState(parts, key) {
+  const address = key ? `${ADDRESS}?key=${encodeURIComponent(key)}` : ADDRESS;
   const saved = Object.fromEntries(Object.entries(parts).map(([name, take]) => [name, JSON.stringify(take())]));
   let isBusy = false;
   const changes = () => Object.entries(parts).map(([name, take]) => [name, JSON.stringify(take())]).filter(([name, text]) => text !== saved[name]);
@@ -37,7 +38,7 @@ export function keepState(parts) {
     if (!changed.length) return;
     isBusy = true;
     try {
-      const { ok } = await fetch(ADDRESS, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bodyOf(changed) });
+      const { ok } = await fetch(address, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bodyOf(changed) });
       if (ok) for (const [name, text] of changed) saved[name] = text;
     } catch {
       // The server is away. It gets this the next time.
@@ -48,7 +49,7 @@ export function keepState(parts) {
   window.addEventListener('pagehide', () => {
     const changed = changes();
     if (!changed.length) return;
-    navigator.sendBeacon(ADDRESS, new Blob([bodyOf(changed)], { type: 'application/json' }));
+    navigator.sendBeacon(address, new Blob([bodyOf(changed)], { type: 'application/json' }));
     for (const [name, text] of changed) saved[name] = text;  // the browser may show this same page again
   });
 }
@@ -58,16 +59,18 @@ export function saveRoom(sim, team) {
   return {
     map: sim.cell.mark,
     racks: sim.cell.realSides,
-    busy: team.busy,
+    jobs: team.pending,
     books: sim.books.map(({ object: { position, quaternion } }) => round([...position, ...quaternion])),
     things: sim.floor.things.map(({ person, x, y, turn, half, radius, from, to }) => ({ person, x, y, turn, half, radius, from, to })),
-    robots: team.workers.map(({ machine, trayed, landmark, moving }) => ({
+    robots: team.workers.map(({ machine, trayed, landmark, moving, taken }) => ({
       pose: round(machine.robot.pose), belief: round(machine.belief), angles: round(machine.robot.angles), grip: machine.robot.grip,
       closed: machine.gripperClosed, sucking: Boolean(machine.sucking),
       held: machine.held && { id: machine.held.book.id, pose: round(machine.held.pose.elements) },
       riding: [...machine.riding].map(([{ id }, pose]) => ({ id, pose: round(pose.elements) })),
-      trayed: [...trayed], landmark, moving,
+      trayed: [...trayed], landmark, moving, taken,
     })),
+    selected: team.selected.index,
+    choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
     shelved: [...team.shelved],
     tabled: [...team.tabled],
   };
@@ -111,6 +114,7 @@ export function restoreRoom(room, sim, team) {
     machine.moveLinks(true);
     for (const [tray, id] of saved.trayed) worker.trayed.set(tray, id);
     worker.landmark = saved.landmark;
+    worker.taken = saved.taken ?? null;
   });
 
   // A robot that was moving a book had not yet, or no longer, the right place for it on the lists.
@@ -125,10 +129,18 @@ export function restoreRoom(room, sim, team) {
       team.forget(moving);
       if (slot >= 0) team.shelved.set(slot, moving);
       else if (machine.riding.has(book)) worker.trayed.set(nearest(cell.traySlots, at), moving);
-      else team.tabled.set(moving, { table: cell.tableAt(book.object.position), seen: null });
+      else {
+        // It was just let go, so the robot knows where that was, as well as it knows its own place.
+        const [x, y, heading] = machine.belief, off = heading - machine.robot.pose[2], c = Math.cos(heading), s = Math.sin(heading);
+        const table = cell.tableAt(book.object.position), position = [x + c * at.x - s * at.y, y + s * at.x + c * at.y, at.z];
+        const isThere = at.z > cell.table.top;
+        team.tabled.set(moving, { table, seen: isThere ? { id: moving, position, yaw: book.turn + off, flat: book.flat, thickness: book.thickness, table, on_table: true, on_pile: false } : null });
+      }
     }
   });
   for (const worker of team.workers) worker.settle();
+  team.select(team.workers[room.selected] ?? team.workers[0]);
+  Object.assign(team, room.choices);
 }
 
 /** The index of the place closest to a point. */

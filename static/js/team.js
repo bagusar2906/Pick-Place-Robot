@@ -3,6 +3,20 @@ import { COLORS } from './simulation.js';
 import { Worker, post } from './worker.js';
 
 const FETCH = 5;  // books that one click brings to the table
+/** What the robots can be asked to do, by name. What a job has to remember to go on after a reload of the page it writes into its `args`. */
+const JOBS = {
+  fill: (team, { rack }) => team.fillRacks(rack),
+  fetch: (team, args) => team.fetchBooks(args),
+  stock: (team) => team.takeStock(),
+  sort: (team, { rack, by }) => team.sortBooks(rack, by),
+  mix: (team) => team.mixUp(),
+  ask: (team, args) => team.fulfil(args),
+  drive: async (team, { place, robot }) => {
+    await team.drive(place, team.workers[robot]);
+    return `${team.titleOf(team.workers[robot])} is at the ${place}${team.cell.isTable(place) ? '' : ' rack'}.`;
+  },
+  clear: (team) => team.putAway(),
+};
 const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
 
 export class Team {
@@ -24,9 +38,10 @@ export class Team {
     this.places = new Map();    // parking place -> the robot that is there or on its way there
     this.driving = null;        // the robot that may drive
     this.job = { stopped: false };
+    this.doing = null;          // the job in hand, unless that is errands
     this.busy = false;
     this.changes = [];          // what somebody wants to do by hand once the robots have stopped
-    this.queue = [];            // jobs to do after this one: { name, work }, or errands with one book: { name, book, to, rack }
+    this.queue = [];            // jobs to do after this one: { name, kind, args }, see JOBS, or errands with one book: { name, book, to, rack }
     this.rack = '';             // where books go, '' for any rack
     this.table = '';            // where they are brought, '' for any table
     this.isPiling = true;       // whether books are left on the tables in piles
@@ -48,8 +63,14 @@ export class Team {
 
   isStored(id) { return this.slotWith(id) !== undefined || this.carrierOf(id) !== undefined; }
 
-  /** What the robots last saw on the tables. */
-  seenOnTables() { return [...this.tabled.values()].map(({ seen }) => seen).filter(Boolean); }
+  /** What the robots last saw on the tables, and the piles from which they have taken the top book since. Nobody has seen those, so they have no id. */
+  seenOnTables() {
+    const { top } = this.cell.table, thin = Math.min(...this.cell.book.thicknesses);
+    const rests = this.workers.map(({ taken }) => taken).filter((taken) => taken && taken.position[2] - taken.thickness / 2 > top + 0.01)
+      .map(({ position: [x, y, z], yaw, flat, thickness, table }) => (
+        { id: null, position: [x, y, z - (thickness + thin) / 2], yaw, flat, thickness: thin, table, on_table: true, on_pile: false }));
+    return [...[...this.tabled.values()].map(({ seen }) => seen).filter(Boolean), ...rests];
+  }
 
   /** At the start the robots know which books are on which table, but not where there. */
   listTables() {
@@ -59,6 +80,7 @@ export class Team {
 
   /** Puts on the list what a robot has `found` on a whole `table`. Books that should be there and are not in sight may be under others. */
   noteTable(table, found) {
+    for (const worker of this.workers) if (worker.taken?.table === table) worker.taken = null;
     for (const entry of this.tabled.values()) {
       if (entry.table !== table) continue;
       entry.last = entry.seen ?? entry.last;
@@ -75,6 +97,12 @@ export class Team {
   rackOf(id) {
     return this.cell.slots[this.slotWith(id)]?.rack
       ?? (this.carrierOf(id) ? 'tray' : this.tabled.get(id)?.table ?? this.cell.tables[0].name);
+  }
+
+  /** Whether the lists have a book at `place`: a rack, a table, or any of the "racks" or of the tables, "table". */
+  isAt(id, place) {
+    const at = this.rackOf(id);
+    return place === 'table' ? this.cell.isTable(at) : place === 'racks' ? this.rackNames.includes(at) : at === place;
   }
 
   /** Takes a book off all lists. */
@@ -115,7 +143,7 @@ export class Team {
     worker.machine.stop();
   }
 
-  /** Chooses the robot that does what one is enough for. The page replaces this to show it too. */
+  /** Chooses the robot that does what one is enough for. */
   select(worker) { this.selected = worker; }
 
   // --- jobs -------------------------------------------------------------------------
@@ -130,11 +158,28 @@ export class Team {
     if (!this.job.stopped) this.stop();
   }
 
-  /** Does `work`, which resolves to what to say at the end. If the robots are busy, it waits for its turn under `name`. */
-  run(work, name = 'a job') { return this.add({ name, work }); }
+  /** What to call a robot at the start of a sentence. */
+  titleOf({ number }) { return this.workers.length > 1 ? `Robot ${number}` : 'The robot'; }
+
+  /** Does a job of this `kind`, see JOBS. If the robots are busy, it waits for its turn under `name`. */
+  run(kind, args, name) { return this.add({ name, kind, args }); }
 
   /** Has a robot take one book `to` the "racks", the name of a table, or "table" for any of them. Each robot does one such errand at a time. */
   send(id, to, rack = this.rack) { return this.add({ name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack }); }
+
+  /** The jobs to go on with after a reload: what the robots are doing and what waits. */
+  get pending() {
+    const open = !this.busy || this.job.stopped ? [] : this.doing ? [this.doing] : this.workers.map(({ errand }) => errand).filter((errand) => errand && !errand.cancelled);
+    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear').map(({ name, kind, args, book, to, rack }) => ({ name, kind, args, book, to, rack }));
+  }
+
+  /** Goes on with the `jobs` that were `pending`. First the robots put away what they hold. */
+  resume(jobs) {
+    if (!jobs.length) return;
+    if (this.workers.some(({ machine }) => machine.held)) this.queue.push({ name: 'put away what is in the grippers', kind: 'clear', args: {} });
+    this.queue.push(...jobs.slice(0, -1));
+    this.add(jobs.at(-1));
+  }
 
   async add(job) {
     this.queue.push(job);
@@ -142,7 +187,7 @@ export class Team {
     this.said = '';
     while (this.queue.length) {
       // Errands stay in the queue until a robot takes them.
-      const went = await this.carryOut(this.queue[0].work ? this.queue.shift().work : null);
+      const went = await this.carryOut(this.queue[0].kind ? this.queue.shift() : null);
       for (const change of this.changes.splice(0)) change();
       if (went || !this.queue.length) continue;
       const dropped = this.queue.map(({ name }) => name).join(', ');
@@ -151,11 +196,11 @@ export class Team {
     }
   }
 
-  /** Does `work` now, or the errands if it is null. Resolves to whether others can follow: it went well, or those were asked for after Stop. */
-  async carryOut(work) {
+  /** Does the job `doing` now, or the errands if it is null. Resolves to whether others can follow: it went well, or those were asked for after Stop. */
+  async carryOut(doing) {
     const holders = this.workers.filter(({ machine }) => machine.held);
     // One robot can do errands while the other one has its hand full.
-    if (holders.length && (work || holders.length === this.workers.length)) {
+    if (holders.length && doing?.kind !== 'clear' && (doing || holders.length === this.workers.length)) {
       const [holder] = holders;
       this.select(holder);  // the button for its gripper works for the chosen one
       const name = this.workers.length > 1 ? `The gripper of robot ${holder.number}` : 'The gripper';
@@ -163,6 +208,7 @@ export class Team {
       return false;
     }
     const job = this.job = { stopped: false };
+    this.doing = doing;
     const began = this.sim.time;
     this.busy = true;
     this.driving = null;
@@ -174,7 +220,7 @@ export class Team {
       worker.startAfresh();
     }
     try {
-      const result = await (work ? work() : this.doErrands());
+      const result = await (doing ? JOBS[doing.kind](this, doing.args) : this.doErrands());
       const seconds = Math.round(this.sim.time - began);
       const took = this.moved ? ` It took ${seconds < 60 ? '' : `${Math.floor(seconds / 60)} min `}${seconds % 60} s.` : '';
       this.say(job.stopped ? 'Stopped.' : result + took);
@@ -184,9 +230,10 @@ export class Team {
       return job.stopped;
     } finally {
       this.busy = false;
+      this.doing = null;
       this.moved = 0;
       for (const worker of this.workers) {
-        worker.plans.clear();
+        worker.drawWay();
         worker.say('');
       }
     }
@@ -231,7 +278,7 @@ export class Team {
 
   /** The errands that can be done now: those before the next job that takes all robots. */
   openErrands() {
-    const end = this.queue.findIndex(({ work }) => work);
+    const end = this.queue.findIndex(({ kind }) => kind);
     return end < 0 ? this.queue : this.queue.slice(0, end);
   }
 
@@ -337,6 +384,19 @@ export class Team {
     return `Done. Moved ${count(moved)}.${ended ? ` Cancelled ${ended}.` : ''}${held}`;
   }
 
+  /** Has the robots put away the books they hold. Resolves to what was done, in words. */
+  async putAway() {
+    await this.together((worker) => worker.putAway(), this.workers.filter(({ machine }) => machine.held));
+    return 'Done.';
+  }
+
+  /** Has somebody mix up the books in the racks. Resolves to what happened, in words. */
+  async mixUp() {
+    if (!this.workers.every((worker) => worker.isHome())) throw new Error('Fold the arm first, with Go home.');
+    const moved = this.sim.mixUp();
+    return `Somebody moved ${count(moved)} in the racks. The ${this.workers.length > 1 ? 'robots do' : 'robot does'} not know that yet.`;
+  }
+
   /** Sends a robot to a parking place. */
   drive(name, robot = this.selected) {
     return this.together(async (worker) => {
@@ -365,7 +425,7 @@ export class Team {
         const seen = await worker.survey();
         if (this.job.stopped) return;
         if (worker.isFresh) looked.add(worker.place);
-        if (all) for (const d of seen) if (d.on_table && !done.has(d.id)) left.add(d.id);
+        if (all) for (const d of seen) if (d.id !== null && d.on_table && !done.has(d.id)) left.add(d.id);
         const open = [...left].filter((id) => !skipped.has(id) && (claims.get(id) ?? worker) === worker);
         // Tables to look at, first the one where it is. Books not in sight are looked for where the list has them, then elsewhere.
         const hidden = new Set(open.filter((id) => !this.isStored(id) && !seen.some((d) => d.id === id)).map((id) => this.rackOf(id)));
@@ -456,11 +516,15 @@ export class Team {
     return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on a table.${full}`;
   }
 
-  /** Fetches a few books from anywhere in the racks. */
-  async fetchBooks(table = this.table) {
-    const left = [...this.shelved.values()], ids = [];
-    while (ids.length < FETCH && left.length) ids.push(...left.splice(Math.floor(Math.random() * left.length), 1));
-    const moved = await this.moveAll(ids, table || 'table');
+  /** Fetches a few books from anywhere in the racks, or those of `args.ids` that are not there yet. */
+  async fetchBooks(args) {
+    const { table } = args;
+    if (!args.ids) {
+      const left = [...this.shelved.values()];
+      args.ids = [];
+      while (args.ids.length < FETCH && left.length) args.ids.push(...left.splice(Math.floor(Math.random() * left.length), 1));
+    }
+    const moved = await this.moveAll(args.ids.filter((id) => !this.isAt(id, table || 'table')), table || 'table');
     return `Done. Moved ${count(moved)} to the ${table || 'tables'}.`;
   }
 
@@ -533,23 +597,26 @@ export class Team {
   }
 
   /** Has the server turn a request in plain words into actions, and carries them out. */
-  async fulfil(text) {
+  async fulfil(args) {
     this.tell('');
     for (const worker of this.workers) worker.say('Thinking…');
-    const { actions, reply } = await post('/api/ask', {
-      text, books: this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) })) });
+    if (!args.actions) {
+      Object.assign(args, { done: 0 }, await post('/api/ask', {
+        text: args.text, books: this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) })) }));
+    }
+    const { actions, reply } = args;
     this.tell(reply);
     let moved = 0, said = '';
-    for (const { do: what, books, to, by } of actions) {
-      if (this.job.stopped) return null;
+    for (const { do: what, books, to, by } of actions.slice(args.done)) {
       if (what === 'drive') await this.drive(to === 'table' ? this.cell.tables[0].name : to);
       else if (what === 'check') said = await this.takeStock(to === 'racks' ? this.rackNames : [to]);
       else if (what === 'sort') said = await this.sortBooks(to === 'racks' ? '' : to, by);
       else {
         const toTable = to === 'table' || this.cell.isTable(to);
-        const isThere = (at) => (to === 'table' ? this.cell.isTable(at) : to === 'racks' ? this.rackNames.includes(at) : at === to);
-        moved += await this.moveAll(books.filter((id) => !isThere(this.rackOf(id))), toTable ? to : 'racks', toTable || to === 'racks' ? '' : to);
+        moved += await this.moveAll(books.filter((id) => !this.isAt(id, to)), toTable ? to : 'racks', toTable || to === 'racks' ? '' : to);
       }
+      if (this.job.stopped) return null;
+      args.done += 1;
     }
     if (said) return said;
     if (moved) return `Done. Moved ${count(moved)}.`;

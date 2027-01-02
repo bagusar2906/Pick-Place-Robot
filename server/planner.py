@@ -29,6 +29,7 @@ DROP = 0.001            # the gripper lets go this far above the shelf or the ta
 CLEARANCE = 0.01        # gap kept to things on the way. Moves are checked in steps, so a few mm may be lost in between
 TIGHT = 0.003           # smallest allowed gap while reaching for a place
 FLOOR = 0.02
+ODD_GRASP = 0.2         # by which a book may be held differently from usual, as the norm of the difference of the frames
 ARM_RADIUS = 0.055      # of the upper arm and the forearm, for collisions with the arm itself
 FOOT = (0.10, CELL["robot"]["height"] + 0.25)  # radius and top of the space the foot and shoulder take up
 CHASSIS = Box((0, 0, 0), 0, (-CELL["base"]["length"] / 2, -CELL["base"]["width"] / 2, 0),
@@ -92,6 +93,15 @@ def finger_holds(thickness=THICKNESS):
     """Ways to hold a book by the spine with the fingers: with the gripper either way up."""
     return [Hold(translation((GRIP - LENGTH / 2, 0, 0)) @ rotation((1, 0, 0), roll), np.array([-BACK_OFF, 0, 0]), ("close", "open"), thickness)
             for roll in (0.0, math.pi)]
+
+
+def hold_like(grasp, thickness=THICKNESS):
+    """The way to hold a book that is closest to `grasp`, the book's frame in the tool frame (4 x 4)."""
+    holds = [*finger_holds(thickness), *cup_holds("front", thickness), *cup_holds("back", thickness)]
+    hold = min(holds, key=lambda hold: np.linalg.norm(np.linalg.inv(hold.tool) - grasp))
+    if np.linalg.norm(np.linalg.inv(hold.tool) - grasp) > ODD_GRASP:
+        raise PlanningError("The book is held in a way that the robot cannot put it down from.")
+    return hold
 
 
 class PlanningError(Exception):
@@ -560,6 +570,43 @@ class Planner:
         if placing is None:
             raise self._trouble(put.seen_from(self.base), HOME, holds, False)
         return self._timed(placing)
+
+    def put_away(self, joints, grasp, put=None, thickness=THICKNESS):
+        """Plans putting down a book that is held like `grasp`, see hold_like, wherever the arm is with it, or without `put` only folding the arm.
+
+        Returns (stages, put): a `put.flat` of "any" becomes the cover that is up then.
+        """
+        hold = hold_like(grasp, thickness)
+        away = self._start_with(joints, hold)
+        lift = [("lift", away, None)] if len(away) > 1 else []
+        if put is None:
+            return self._timed([*lift, ("fold", self.joint_path(away[-1], HOME, hold.book), None)]), None
+        if hold.actions[0] == "suck" and (put.rack or put.tray):
+            raise PlanningError("A book has to stand before it can go into a rack or onto the tray.", "put")
+        if hold.actions[0] != "suck" and put.flat:
+            raise PlanningError("The fingers can only put a book down standing.", "put")
+        if put.flat:
+            # The cup sucks at the cover that is up, and points along the tool's -z.
+            put = replace(put, flat="back" if hold.tool[1, 2] > 0 else "front")
+        put = replace(put, thickness=thickness)
+        placing = self._place(away[-1], hold, put)
+        if placing is None:
+            raise self._trouble(put.seen_from(self.base), HOME, [hold], False)
+        return self._timed([*lift, *placing]), put
+
+    def _start_with(self, joints, hold):
+        """Like _start, with a book in the gripper: a path up, and out of the shelf, if it is close to something."""
+        start = np.clip(np.asarray(joints, float), self.robot.lower, self.robot.upper)
+        if self.is_free(start, hold.book):
+            return [start]
+        here = self.robot.tcp(start)
+        for up in (LIFT, 0.03, TABLE_LIFT, 0.1):
+            raised = translation((0, 0, up)) @ here
+            for poses in ([here, raised], *([here, raised, raised @ translation((-out, 0, 0))] for out in (0.1, 0.2, 0.25))):
+                path = self.straight_path(start, poses, hold.book)
+                if path and self.is_free(path[-1], hold.book):
+                    return path
+        return [start]
 
     def _fits(self, hold, put, below=()):
         """Whether the arm can put a book it has like this to `put`, wherever it comes from."""

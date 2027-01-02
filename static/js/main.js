@@ -1,10 +1,9 @@
+// The page: shows the room that the server runs, see host.js, and passes on what somebody wants of it.
 import * as THREE from 'three';
-import { loadRobot } from './robot.js';
-import { createCameras } from './camera.js';
-import { loadCell, makeBase, makeBook, makeHighlight, makeLandmarks, makeOutline, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
-import { createSimulation } from './simulation.js';
-import { fits, keepState, loadState, restoreRoom, saveRoom } from './state.js';
-import { Team } from './team.js';
+import { loadCell, makeHighlight, makeOutline, standRack } from './cell.js';
+import { CAMERAS, connect, show as showFrame } from './live.js';
+import { PAINT, furnish } from './room.js';
+import { keepState, loadState } from './state.js';
 import { createViewer } from './viewer.js';
 import { DRAWN } from './worker.js';
 
@@ -12,8 +11,6 @@ const STAGE_NAMES = {
   look: 'Look at a shelf', survey: 'Look at the table', drive: 'Drive', fold: 'Fold the arm', approach: 'Move to the book', reach: 'Take hold', lift: 'Take it out', carry: 'Carry',
   insert: 'Put on the shelf', lower: 'Put on the table', stand: 'Stand it up', lay: 'Lay it down', retreat: 'Back off', home: 'Return',
 };
-const PAINT = [{ shell: 0xe2e6ec, lines: 0x35c2ff }, { shell: 0xf2a65a, lines: 0xff9a3c }];  // of each robot, and of its way and outline
-const ROBOTS = new URLSearchParams(location.search).get('robots') === '1' ? 1 : PAINT.length;
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
@@ -24,27 +21,41 @@ function setStatus(text, bad = false) {
   $('status').classList.toggle('bad', bad);
 }
 
+// --- the connection to the room ---------------------------------------------------
+
+let trouble = 'The room is starting…';  // why there is nothing new to show, or null
+let world = null;                       // { map, robots, racks } of the room on this page
+let onFrame = () => {}, onPicture = () => {};
+let started;
+const firstRoom = new Promise((resolve) => { started = resolve; });
+const isSame = (a, b) => JSON.stringify([a.map, a.robots, a.racks]) === JSON.stringify([b.map, b.robots, b.racks]);
+const link = connect('', (message) => {
+  if (message instanceof ArrayBuffer) return onPicture(message);
+  if (message.type === 'frame') return onFrame(message);
+  if (message.type === 'room') {
+    if (world && !isSame(world, message)) return location.reload();  // another room, with other racks or robots
+    world = message;
+    trouble = null;
+    started(message);
+  } else if (message.type === 'host') {
+    if (message.up) link.send({ do: 'hello' });
+    else trouble = message.trouble || 'The room is starting…';
+  }
+  if (trouble) setStatus(trouble, trouble !== 'The room is starting…');
+}, () => {
+  trouble = 'The server is not answering. Is it still running?';
+  setStatus(trouble, true);
+});
+/** Asks the room for something, see `commands` in host.js. */
+const ask = (what, details) => link.send({ do: what, ...details });
+
 async function main() {
-  const { room, page = {} } = await loadState();
+  const [{ page = {} }, room] = await Promise.all([loadState(), firstRoom]);
   const cell = await loadCell(room);
-  const robots = await Promise.all(PAINT.slice(0, ROBOTS).map(() => loadRobot(cell.robot.height)));
+  const ROBOTS = room.robots;
+  const { sim, team, robots } = await furnish(viewer, cell, ROBOTS, (name) => $(`${name}-camera`), { say() {}, tell() {} });
   const bases = robots.map(({ base }) => base);
-  const sim = await createSimulation(robots, cell);
-  await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
-  viewer.scene.add(
-    ...bases, ...cell.tables.map((at) => standRack(makeTable(cell.table), { angle: at.turn * DEGREES, position: [at.x, at.y] })), ...sim.books.map((book) => book.object),
-    ...cell.realSides.map((side) => standRack(makeRack(cell), side)));
-  // The main table has the first tags, then come the racks, then the other tables.
-  const [first, ...more] = cell.tables.map((at) => {
-    const { x, y } = cell.fromTable(at, { x: cell.table.x[0], y: 0, turn: 0 });
-    return { angle: at.turn * DEGREES, position: [x, y], side: cell.landmarks.table };
-  });
-  const marked = [first, ...cell.realSides.map((side) => ({ ...side, side: cell.landmarks.rack })), ...more];
-  viewer.scene.add(...await Promise.all(marked.map(async (at, i) => standRack(await makeLandmarks(cell.landmarks, i, at.side), at))));
-  viewer.scene.add(sim.floor.group);
   viewer.camera.layers.enable(DRAWN);
-  const cameras = await createCameras(viewer, robots, { wrist: $('wrist-camera'), base: $('base-camera') });
-  const team = new Team(sim, cell, cameras, PAINT.map(({ lines }) => lines), { say: setStatus, tell: (text) => { $('said').textContent = text; } });
   const drawings = robots.map((robot, i) => {
     const laser = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xff3b30, size: 0.035 }));  // what its scanner sees
     laser.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * 360), 3));
@@ -52,14 +63,11 @@ async function main() {
     laser.layers.set(DRAWN);
     const ghost = makeOutline(cell.base, PAINT[i].lines);  // where it thinks it is
     viewer.scene.add(ghost, team.workers[i].plans);
-    const { model: chassis, wheels } = makeBase(cell.robot, cell.base, ROBOTS > 1 ? i + 1 : 0, PAINT[i].shell);
-    robot.base.add(laser, chassis, makeTray(cell));
-    robot.wheels = wheels;
-    robot.tcp.add(makeSuctionCup(cell.suction));
+    robot.base.add(laser);
     return { laser, ghost };
   });
   Object.assign(window, { sim, team });  // handy in the browser console
-  const nameOf = ({ number }) => (ROBOTS > 1 ? `Robot ${number}` : 'The robot');
+  const nameOf = (worker) => team.titleOf(worker);
 
   // --- which robot ------------------------------------------------------------------
   // One is selected. Its cameras, its plan and its joints are shown, and it does what one robot is enough for.
@@ -74,16 +82,18 @@ async function main() {
     const row = document.createElement('label');
     row.innerHTML = '<input type="radio" name="robot"><strong></strong><span></span>';
     row.style.setProperty('--paint', `#${PAINT[worker.index].lines.toString(16).padStart(6, '0')}`);
-    row.children[0].addEventListener('change', () => select(worker));
+    row.children[0].addEventListener('change', () => {
+      select(worker);
+      ask('select', { robot: worker.index });
+    });
     row.children[1].textContent = nameOf(worker);
     $('robots').append(row);
     return { worker, radio: row.children[0], text: row.children[2] };
   });
   $('robots').hidden = ROBOTS === 1;
-  team.select = select;
   select(team.workers[0]);
   $('robot-count').value = ROBOTS;
-  $('robot-count').addEventListener('change', () => { location.search = $('robot-count').value === '1' ? '?robots=1' : ''; });
+  $('robot-count').addEventListener('change', () => ask('robots', { count: Number($('robot-count').value) }));
 
   // --- moving books by hand ---------------------------------------------------------
 
@@ -97,7 +107,7 @@ async function main() {
       input.addEventListener('change', () => {
         if (sim.isHeld(book)) return;
         const [x, y, turn] = inputs.map((field) => field.valueAsNumber || 0);
-        sim.moveBook(book, { x: x / 100, y: y / 100, turn: turn / DEGREES });
+        ask('book', { book: book.id, x: x / 100, y: y / 100, turn: turn / DEGREES });
       });
       return input;
     });
@@ -168,7 +178,7 @@ async function main() {
     const start = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
     if (!start) return;
     drag = { thing, book, plane, dx: from.x - start.x, dy: from.y - start.y, turn: book?.turn };
-    if (thing) thing.grabbed = true;
+    if (thing) ask('thing', { thing: thing.id, grabbed: true });
     viewer.controls.enabled = false;
     viewer.canvas.setPointerCapture(event.pointerId);
   }, true);
@@ -181,12 +191,12 @@ async function main() {
     }
     viewer.canvas.style.cursor = 'grabbing';
     const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3());
-    if (point && drag.thing) sim.floor.place(drag.thing, point.x + drag.dx, point.y + drag.dy);
-    else if (point) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
+    if (point && drag.thing) ask('thing', { thing: drag.thing.id, x: point.x + drag.dx, y: point.y + drag.dy, grabbed: true });
+    else if (point) ask('book', { book: drag.book.id, x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
   });
   for (const type of ['pointerup', 'pointercancel']) {
     viewer.canvas.addEventListener(type, () => {
-      if (drag?.thing) drag.thing.grabbed = false;
+      if (drag?.thing) ask('thing', { thing: drag.thing.id, grabbed: false });
       drag = null;
       viewer.controls.enabled = true;
     });
@@ -201,70 +211,54 @@ async function main() {
     const [, slider, output] = row.children;
     slider.min = Math.ceil(lower * DEGREES);
     slider.max = Math.floor(upper * DEGREES);
-    slider.addEventListener('input', () => {
-      const { machine } = team.selected, angle = slider.value / DEGREES;
-      team.byHand(() => {
-        if (machine.jog(i, angle)) setStatus('Moving the arm by hand.');
-        else setStatus('That would push the arm into something.', true);
-      }, team.selected);
-    });
+    slider.addEventListener('input', () => ask('jog', { robot: team.selected.index, joint: i, angle: slider.value / DEGREES }));
     $('joints').append(row);
     return { slider, output };
   });
-  $('gripper').addEventListener('click', () => {
-    const { machine } = team.selected, closed = machine.gripperClosed, letsGo = machine.held && machine.sucking;
-    team.byHand(() => (letsGo ? machine.setSuction(false) : machine.setGripper(!closed)), team.selected);
-  });
-  $('reset').addEventListener('click', () => team.byHand(() => {
-    team.reset();
-    setStatus('Ready.');
-  }));
+  $('gripper').addEventListener('click', () => ask('gripper', { robot: team.selected.index }));
+  $('reset').addEventListener('click', () => ask('reset'));
 
   // --- what the robots can do -------------------------------------------------------
   // While they are at work, a job waits until those before it are done. It keeps what was chosen when it was asked for.
 
   for (const { name } of cell.rack.sides) for (const id of ['rack', 'sort-rack']) $(id).append(new Option(`${name} rack`, name));
   for (const { name } of cell.tables) $('table').append(new Option(name, name));
-  const choose = () => Object.assign(team, { rack: $('rack').value, table: $('table').value, isPiling: $('table-mode').value === 'pile' });
+  const choose = () => ask('choose', { rack: $('rack').value, table: $('table').value, isPiling: $('table-mode').value === 'pile' });
   for (const id of ['rack', 'table', 'table-mode']) $(id).addEventListener('change', choose);
-  const choices = ['rack', 'table', 'table-mode', 'sort-rack', 'sort-by'].map($);
+  /** Shows what is chosen in the room, maybe on another page. */
+  const showChoices = ({ rack, table, isPiling }) => {
+    for (const [id, value] of Object.entries({ rack, table, 'table-mode': isPiling ? 'pile' : 'stand' })) if (document.activeElement !== $(id)) $(id).value = value;
+  };
+  const choices = ['sort-rack', 'sort-by'].map($);
   for (const field of choices) {
     const chosen = page.choices?.[field.id];
     if ([...field.options].some(({ value }) => value === chosen)) field.value = chosen;
   }
-  choose();
   $('to-racks').disabled = $('to-table').disabled = false;
   $('to-racks').addEventListener('click', () => {
     const { rack } = team;
-    team.run(() => team.fillRacks(rack), rack ? `fill the ${rack} rack` : 'fill the racks');
+    ask('run', { kind: 'fill', args: { rack }, name: rack ? `fill the ${rack} rack` : 'fill the racks' });
   });
   $('to-table').addEventListener('click', () => {
     const { table } = team;
-    team.run(() => team.fetchBooks(table), `bring 5 books${table && ` to the ${table}`}`);
+    ask('run', { kind: 'fetch', args: { table }, name: `bring 5 books${table && ` to the ${table}`}` });
   });
-  $('stock').addEventListener('click', () => team.run(() => team.takeStock(), 'take stock'));
+  $('stock').addEventListener('click', () => ask('run', { kind: 'stock', args: {}, name: 'take stock' }));
   $('sort').addEventListener('click', () => {
     const rack = $('sort-rack').value, by = $('sort-by').value;
-    team.run(() => team.sortBooks(rack, by), `sort ${rack ? `the ${rack} rack` : 'all racks'}`);
+    ask('run', { kind: 'sort', args: { rack, by }, name: `sort ${rack ? `the ${rack} rack` : 'all racks'}` });
   });
   // Nobody reaches into a rack where an arm is at work, so this waits as well.
-  $('mix').addEventListener('click', () => team.run(async () => {
-    if (!team.workers.every((worker) => worker.isHome())) throw new Error('Fold the arm first, with Go home.');
-    const moved = sim.mixUp();
-    return `Somebody moved ${moved} ${moved === 1 ? 'book' : 'books'} in the racks. The ${ROBOTS > 1 ? 'robots do' : 'robot does'} not know that yet.`;
-  }, 'mix up books'));
+  $('mix').addEventListener('click', () => ask('run', { kind: 'mix', args: {}, name: 'mix up books' }));
   $('ask').addEventListener('submit', (event) => {
     event.preventDefault();
     const text = $('wish').value.trim();
-    if (text) team.run(() => team.fulfil(text), `“${text}”`);
+    if (text) ask('run', { kind: 'ask', args: { text }, name: `“${text}”` });
   });
-  $('stop').addEventListener('click', () => team.stop());
+  $('stop').addEventListener('click', () => ask('stop'));
   const sendTo = (place, label) => {
     const robot = team.selected;
-    team.run(async () => {
-      await team.drive(place, robot);
-      return `${nameOf(robot)} is at the ${label}.`;
-    }, `${nameOf(robot).replace('The', 'the')} to the ${label}`);
+    ask('run', { kind: 'drive', args: { place, robot: robot.index }, name: `${nameOf(robot).replace('The', 'the')} to the ${label}` });
   };
   $('home').addEventListener('click', () => sendTo(cell.tables[0].name, cell.tables[0].name));
   for (const { name } of cell.parking) {
@@ -274,26 +268,10 @@ async function main() {
     $('drives').append(button);
   }
 
-  $('push').addEventListener('click', () => {
-    if (team.busy) pushes.add(team.selected);
-    else if (team.selected.isHome()) push(team.selected);
-    else setStatus('Fold the arm first, with Go home.', true);
-  });
-  const pushes = new Set();  // robots that get a push once they drive. With its arm in a rack, one would break something
-  function push(worker) {
-    pushes.delete(worker);
-    worker.machine.push();
-    setStatus(`Somebody pushed ${nameOf(worker).replace('The', 'the')}. It does not know that yet.`);
-  }
-
-  $('add-box').addEventListener('click', () => {
-    if (!sim.floor.addBox()) setStatus('There is no room for another box. Drag one of them, or clear the floor.', true);
-  });
-  $('person').addEventListener('click', () => {
-    if (sim.floor.person) sim.floor.remove(sim.floor.person);
-    else sim.floor.addPerson();
-  });
-  $('clear-floor').addEventListener('click', () => sim.floor.clear());
+  $('push').addEventListener('click', () => ask('push', { robot: team.selected.index }));
+  $('add-box').addEventListener('click', () => ask('box'));
+  $('person').addEventListener('click', () => ask('person'));
+  $('clear-floor').addEventListener('click', () => ask('clear'));
 
   const bookRows = sim.books.map((book) => {
     const row = document.createElement('li');
@@ -301,9 +279,9 @@ async function main() {
     row.querySelector('strong').textContent = `${book.name} ${book.title}`;
     const button = row.querySelector('button');
     button.addEventListener('click', () => {
-      if (team.errandOf(book.id)) return team.cancel(book.id);
+      if (team.errandOf(book.id)) return ask('cancel', { book: book.id });
       const to = team.slotWith(book.id) === undefined ? 'racks' : team.table || 'table', { rack } = team;
-      team.send(book.id, to, rack);
+      ask('send', { book: book.id, to, rack });
     });
     $('seen').append(row);
     return { book, row, button, detail: row.querySelector('small') };
@@ -391,7 +369,7 @@ async function main() {
     showPanel($('panel').hidden);
     fold('panel', $('panel').hidden);
   });
-  $('stop-here').addEventListener('click', () => team.stop());
+  $('stop-here').addEventListener('click', () => ask('stop'));
   for (const [name, layout] of Object.entries(page.pictures ?? {})) pictures[name]?.restore(layout);  // now that it is clear how much room there is
   if (page.camerasHidden) showCameras(false);
 
@@ -399,6 +377,7 @@ async function main() {
 
   const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
 
+  let status = ['Ready.', false];  // what the room says while the robots do nothing
   let listed = null;  // the stages on the page
   /** Lists the stages of a robot's plan. */
   function showPlan({ stages, stageAt }) {
@@ -429,8 +408,9 @@ async function main() {
       ghost.rotation.z = heading;
     });
     const { selected, shelved, busy } = team, { machine, landmark } = selected;
-    if (busy) setStatus(team.job.stopped ? 'Stopping…' : ROBOTS > 1 ? 'At work.' : selected.text);
-    for (const worker of pushes) if (!busy || worker.isRolling()) push(worker);
+    if (trouble) setStatus(trouble, trouble !== 'The room is starting…');
+    else if (!busy) setStatus(...status);
+    else setStatus(team.job.stopped ? 'Stopping…' : ROBOTS > 1 ? 'At work.' : selected.text);
     // How the job before this one ended, and what comes after it.
     const next = [busy && team.said && `Before this: ${team.said}`, team.queue.length && `Next: ${team.queue.map(({ name }) => name).join(', ')}.`]
       .filter(Boolean).join(' ');
@@ -495,8 +475,26 @@ async function main() {
     }
   }
 
+  // --- what comes from the room ---------------------------------------------------
+
+  let chosen = null;  // the robot that the room said is selected
+  onFrame = (frame) => {
+    showFrame(frame, sim, team);
+    if (!frame.info) return;
+    status = frame.info.status;
+    if ($('said').textContent !== frame.info.told) $('said').textContent = frame.info.told;
+    showChoices(frame.info.choices);
+    if (frame.info.selected !== chosen) select(team.workers[chosen = frame.info.selected]);
+  };
+  onPicture = async (message) => {
+    const [robot, name] = new Uint8Array(message, 0, 2), camera = team.workers[robot].cameras[CAMERAS[name]];
+    camera.sent = await createImageBitmap(new Blob([new Uint8Array(message, 2)], { type: 'image/jpeg' }));
+    camera.draw();
+  };
+  ask('hello');  // for the first whole frame
+
   // --- over a reload --------------------------------------------------------------
-  // The server keeps the room and the layout of the page.
+  // The server keeps the layout of the page.
 
   const { camera, controls } = viewer;
   if (page.view) {
@@ -504,33 +502,26 @@ async function main() {
     controls.target.fromArray(page.view.target);
     controls.update();
   }
-  setStatus('Ready.');
-  if (fits(room, cell.mark, ROBOTS)) {
-    try {
-      restoreRoom(room, sim, team);
-      if (room.busy) setStatus('The page was reloaded, which stopped the robots. Everything is where it was.');
-    } catch (e) {
-      console.error('The saved room cannot be restored:', e);
-      team.reset();
-    }
-  }
-  if (team.workers[page.robot]) select(team.workers[page.robot]);
   const places = (vector) => vector.toArray().map((v) => Math.round(v * 1000) / 1000);
   keepState({
-    room: () => saveRoom(sim, team),
     page: () => ({
-      folded: [...folded].sort(), camerasHidden: $('cameras').hidden, robot: team.selected.index,
+      folded: [...folded].sort(), camerasHidden: $('cameras').hidden,
       pictures: Object.fromEntries(Object.entries(pictures).map(([name, picture]) => [name, picture.save()])),
       choices: Object.fromEntries(choices.map(({ id, value }) => [id, value])),
       view: { eye: places(camera.position), target: places(controls.target) },
     }),
   });
 
-  let sinceRefresh = 1;
+  let sinceRefresh = 1, sinceWatch = Infinity, watched = '';
   viewer.start((seconds) => {
-    sim.update(seconds);
-    // In between the robots take pictures of their own. These are only to look at.
-    for (const name of ['wrist', 'base']) if (isShown(name)) team.selected.cameras[name].update(seconds);
+    sim.floor.time += seconds;  // the scanners' dots are worked out here
+    // The robots' cameras take pictures for the page as long as it goes on asking.
+    sinceWatch += seconds;
+    const cameras = CAMERAS.filter(isShown), wanted = team.selected.index + cameras.join();
+    if (sinceWatch > 1 || wanted !== watched) {
+      [sinceWatch, watched] = [0, wanted];
+      if (cameras.length) ask('watch', { robot: team.selected.index, cameras });
+    }
     sinceRefresh += seconds;
     if (sinceRefresh < 0.1) return;
     sinceRefresh = 0;

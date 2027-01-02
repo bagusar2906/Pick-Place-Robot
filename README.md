@@ -14,6 +14,8 @@ python -m venv .venv
 ```
 
 On Linux or macOS use `.venv/bin/` instead of `.venv\Scripts\`. Then open <http://localhost:8080>.
+The server needs Chrome, Edge or Chromium on the same computer, and runs the room in it without a window. It finds the usual ones. `--browser` and a path names another.
+
 `--port` and `--host` change the address. The server has no login, so keep it on `127.0.0.1` unless you trust the network.
 
 Tests: `pip install -r requirements-dev.txt`, then `python -m pytest`.
@@ -49,9 +51,11 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
   Moving the arm by hand, the gripper's button and **Reset scene** stop the robots first. A push comes when the robot drives with its arm folded.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
 - Click a heading in the panel to fold that part, **Hide panel** to give the whole window to the scene. **Stop** stays in reach either way.
-- A reload of the page changes nothing: the server keeps where the books, the robots and the things on the floor are, what the robots know, and how the page is laid out.
-  Only the jobs end, as with **Stop**. All this is in `state.json`, so it outlives a restart of the server too. `--state` names another file. **Reset scene** starts the room afresh, and so does a change in `cell.json` or in the number of robots.
-  Every window shows a room of its own, and the last one in which something changed is kept. So use one at a time.
+- The room runs on the server, see below. Close the page whenever you like: the robots go on with their jobs, and the page shows how far they are when you open it again.
+  Several windows can be open at once, also on other computers. All show the same room, and share the chosen robot and where books go.
+- The server keeps where everything is, what the robots know, their jobs and the layout of the page in `state.json`. `--state` names another file.
+  So the work also goes on after a restart of the server. A robot that held a book then puts it on its tray first, or on the table if it hangs on the suction cup.
+  **Reset scene** starts the room afresh, and so does a change in `cell.json` or in the number of robots.
 - Point at a bookshelf to see its number, its name and how full it is. They are numbered in the order of `rack.sides` in `static/assets/cell.json`.
 - Drag a book to move it on a table, to the other one, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
@@ -199,14 +203,18 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
 | Order of moves for sorting, for one robot or more | `server/sort.py` |
 | Web server | `server/app.py` (aiohttp) |
-| 3D view | `static/js/viewer.js`, `robot.js`, `cell.js` (three.js) |
+| Starting the browser that runs the room, and passing on what it and the pages say | `server/room.py` |
+| What runs in that browser | `static/js/host.js` |
+| How the room gets to the pages | `static/js/live.js` |
+| 3D view | `static/js/viewer.js`, `room.js`, `robot.js`, `cell.js` (three.js) |
 | Physics of the room and the books | `static/js/simulation.js` (Rapier) |
 | Gripper and wheels of a robot, playing a plan | `static/js/machine.js` |
 | What one robot does: finding its place, driving, carrying a book | `static/js/worker.js` |
 | Who does what, and who may go where | `static/js/team.js` |
 | Boxes, the person and the laser scanner | `static/js/floor.js` |
-| Cameras and controls | `static/js/camera.js`, `main.js` |
-| What outlives a reload | `static/js/state.js` |
+| Cameras | `static/js/camera.js` |
+| The page with its controls | `static/js/main.js` |
+| What outlives a restart | `static/js/state.js` |
 | Messaging demo | `/messaging`, `static/js/messaging.js` |
 | Conversion of the robot model | `tools/build_robot.py` |
 
@@ -235,6 +243,8 @@ Without `base` the robot is at the main table.
 The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
 `{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
+`{"joints", "base", "grasp", "thickness", "put", "others"}` puts down a held book from wherever the arm is with it. `grasp` is the book's frame in the gripper's, a 4 x 4 matrix
+column by column. Without `put` it folds the arm with the book.
 `{"joints", "base", "scan": rack}` passes the gripper's camera along the shelves of a rack: one stage `look` for each.
 `{"joints", "base", "look": table}` holds it above the two halves of a table: two stages `survey`, and the arm stays there.
 `{"joints", "base", "drive": [x, y, heading]}` plans a drive, and `{"joints", "base"}` only folds the arm.
@@ -253,7 +263,11 @@ the rack or table it was measured from (the one in `&at=`, if it is in sight), `
 `{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
 if it does not understand. In the answer the place `"table"` means any table.
 
-`GET /api/state` returns what the page saved with `POST /api/state`: `{"room", "page"}`, each an object that only the page looks into. A part that is not sent stays as it was.
+`GET /api/state` returns what was saved with `POST /api/state`: `{"room", "page"}`, each an object that only the pages look into. A part that is not sent stays as it was.
+Only the browser that runs the room can save that. It has a `?key=` which the server makes up at each start.
+
+The WebSocket `/live` shows the room: the top of `static/js/live.js` lists what comes from it. To have something done, send `{"do": ...}` with one of the `commands` in `static/js/host.js`,
+such as `{"do": "send", "book": 3, "to": "racks"}` or `{"do": "stop"}`.
 
 `POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot", "robot"}]}` that sort a rack, or all without `rack`.
 `books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack

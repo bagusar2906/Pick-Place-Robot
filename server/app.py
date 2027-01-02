@@ -1,9 +1,10 @@
-"""Web server: serves the page, plans motions, and runs the messaging demo.
+"""Web server: serves the page, runs the room, plans motions, and runs the messaging demo.
 
-    python -m server.app [--host 127.0.0.1] [--port 8080]
+    python -m server.app [--host 127.0.0.1] [--port 8080] [--browser path]
 """
 import argparse
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -22,6 +23,7 @@ from .cell import SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Plac
 from .floor import find_base, find_things, moved
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
+from .room import Room
 from .sort import NoRoom, Tray, share_moves
 from .vision import Vision
 
@@ -40,6 +42,7 @@ ROBOT = web.AppKey("robot", Robot)
 CLAUDE = web.AppKey("claude", object)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
+ROOM = web.AppKey("room", Room)
 STATE = web.AppKey("state", dict)
 STATE_FILE = web.AppKey("state_file", object)
 STATE_PARTS = {"room", "page"}
@@ -68,15 +71,21 @@ async def read_json(request):
 
 # --- pick and place -------------------------------------------------------------------
 
+def read_thickness(value):
+    """The "thickness" of a book. Without it, the book counts as one of the thickest."""
+    thickness, = numbers([value.get("thickness", THICKNESS)], 1, "thickness")
+    if not min(THICKNESSES) <= thickness <= THICKNESS:
+        raise ValueError(f"thickness must be from {min(THICKNESSES)} to {THICKNESS}")
+    return thickness
+
+
 def read_place(value, name):
     """A Place from {"slot": n} (in a rack), {"tray": n}, {"spot": n} or {"position", "yaw", "flat"} (on a table).
 
     All may have the "thickness" of the book, else it counts as one of the thickest."""
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be an object")
-    thickness, = numbers([value.get("thickness", THICKNESS)], 1, "thickness")
-    if not min(THICKNESSES) <= thickness <= THICKNESS:
-        raise ValueError(f"thickness must be from {min(THICKNESSES)} to {THICKNESS}")
+    thickness = read_thickness(value)
     for key, places in (("slot", SLOTS), ("tray", TRAY_SLOTS), ("spot", SPOTS)):
         if key in value:
             if type(value[key]) is not int or not 0 <= value[key] < len(places):
@@ -90,7 +99,7 @@ def read_place(value, name):
 
 
 async def plan(request):
-    """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put"),
+    """Plans one of: moving a book from "take" to "put", putting down a held book ("hold", "put", or from wherever the arm is "grasp", "put"),
     driving to a base pose ("drive") around what the scanner has "seen" on the floor and the other "robots", looking along the shelves of a rack ("scan"), looking over a table ("look"), or without any of those folding the arm."""
     try:
         body = await read_json(request)
@@ -99,6 +108,8 @@ async def plan(request):
         hold = body.get("hold")
         if hold is not None and (type(hold) is not int or hold not in (0, 1)):
             raise ValueError("hold must be what an earlier plan returned")
+        grasp = numbers(body["grasp"], 16, "grasp") if "grasp" in body else None
+        thickness = read_thickness(body)
         goal = numbers(body["drive"], 3, "drive") if "drive" in body else None
         seen = body.get("seen", [])
         if not isinstance(seen, list) or len(seen) > MOST_SEEN:
@@ -116,7 +127,7 @@ async def plan(request):
             raise ValueError(f"look must be one of {', '.join(TABLES)}")
         moving = goal is None and rack is None and over is None and ("take" in body or "put" in body or hold is not None)
         put = read_place(body.get("put"), "put") if moving else None
-        take = read_place(body.get("take"), "take") if moving and hold is None else None
+        take = read_place(body.get("take"), "take") if moving and hold is None and grasp is None else None
         others = body.get("others", [])
         if not isinstance(others, list) or len(others) > 2 * len(SLOTS):
             raise ValueError(f"others must be a list of at most {2 * len(SLOTS)} places")
@@ -136,6 +147,8 @@ async def plan(request):
             return planner.scan(joints, rack), put, None
         if over:
             return planner.look_over(joints, over), put, None
+        if grasp:
+            return *planner.put_away(joints, np.reshape(grasp, (4, 4), "F"), put, thickness), None
         if take:
             return planner.move_book(joints, take, put)
         return (planner.place_book(joints, hold, put) if put else planner.go_home(joints)), put, None
@@ -234,7 +247,7 @@ async def sort(request):
         {"id": book, "slot": None if isinstance(slot, Tray) else slot, "robot": robot} for book, slot, robot in moves]})
 
 
-# --- what the page looks like after a reload --------------------------------------------
+# --- what the room and the page look like after a restart or a reload --------------------
 
 def read_state(path):
     """What was saved last, or nothing."""
@@ -253,13 +266,16 @@ async def state(request):
 
 
 async def save_state(request):
-    """Keeps the "room", the "page" or both, as the page sent them. Only the page knows what is in there."""
+    """Keeps the "room", the "page" or both, as they were sent. What is in there only the page knows. The room comes from the browser
+    that runs it, which has the ?key= for that."""
     try:
         body = await read_json(request)
         if not body or not body.keys() <= STATE_PARTS or not all(isinstance(part, dict) for part in body.values()):
             raise ValueError('send "room", "page" or both, each a JSON object')
     except ValueError as e:
         return error(400, str(e))
+    if "room" in body and not request.app[ROOM].opens(request):
+        return error(403, "only the browser that runs the room may save it")
     request.app[STATE].update(body)
     if path := request.app[STATE_FILE]:
         try:
@@ -367,8 +383,9 @@ async def no_stale_files(request, handler):
     return response
 
 
-def create_app(state_file=None):
-    """The state of the page is kept in `state_file`, or without one only as long as the server runs."""
+def create_app(state_file=None, run_room=None):
+    """The state of the room and the page is kept in `state_file`, or without one only as long as the server runs.
+    With `run_room`, the browser (or None to look for one), host and port, the server also runs the room."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision()
@@ -377,9 +394,21 @@ def create_app(state_file=None):
     app[STATE_FILE] = state_file
     app[STATE] = read_state(state_file)
     app[IDS] = itertools.count(1)
+    room = app[ROOM] = Room()
+    app.on_shutdown.append(room.close)
+    if run_room:
+        async def running(_):
+            task = asyncio.create_task(room.run(*run_room))
+            yield
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        app.cleanup_ctx.append(running)
     app.add_routes([
         web.get("/", page("index.html")),
         web.get("/messaging", page("messaging.html")),
+        web.get("/room", page("room.html")),
+        web.get("/live", room.connect),
         web.post("/api/plan", plan),
         web.post("/api/detect", detect),
         web.post("/api/ask", wish),
@@ -398,11 +427,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--state", type=Path, default=STATIC.parent / "state.json", help="where to keep what the page looks like")
+    parser.add_argument("--state", type=Path, default=STATIC.parent / "state.json", help="where to keep what the room and the page look like")
+    parser.add_argument("--browser", help="the Chrome, Edge or Chromium that runs the room, without a window")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
-    web.run_app(create_app(args.state), host=args.host, port=args.port)
+    web.run_app(create_app(args.state, (args.browser, args.host, args.port)), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

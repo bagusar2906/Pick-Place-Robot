@@ -9,12 +9,12 @@ const SRGB = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
   return 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
 });
 
-/** For each robot the camera on its gripper, which sees the spine in front of it or a table below it, and the one on its base. */
-export async function createCameras({ renderer, scene }, robots, canvases) {
+/** For each robot the camera on its gripper, which sees the spine in front of it or a table below it, and the one on its base. `canvasOf(name, robot)` is what one draws on. */
+export async function createCameras({ renderer, scene }, robots, canvasOf) {
   const { views } = await (await fetch('/static/assets/camera.json')).json();
-  return robots.map(({ tcp, base }) => ({
-    wrist: new TagCamera('wrist', renderer, scene, tcp, canvases.wrist, views.wrist),
-    base: new TagCamera('base', renderer, scene, base, canvases.base, views.base),
+  return robots.map(({ tcp, base }, i) => ({
+    wrist: new TagCamera('wrist', renderer, scene, tcp, canvasOf('wrist', i), views.wrist),
+    base: new TagCamera('base', renderer, scene, base, canvasOf('base', i), views.base),
   }));
 }
 
@@ -23,6 +23,8 @@ class TagCamera {
     const { width, height } = settings;
     Object.assign(this, { view, renderer, scene, canvas, width, height });
     this.shown = true;     // whether its picture is the one on the canvas, which several cameras may share
+    this.sent = null;      // the finished picture, if it comes from elsewhere
+    this.onPicture = null;  // called when there is a new one on the canvas
     this.detections = [];
     this.slots = [];       // places in the racks that are in the picture of the gripper's camera
     this.query = () => ({});  // what else the server should know about a picture
@@ -51,7 +53,7 @@ class TagCamera {
     this.picture = new OffscreenCanvas(width, height);
     canvas.width = width / 2;
     canvas.height = height / 2;
-    canvas.style.aspectRatio = `${width} / ${height}`;
+    if (canvas.style) canvas.style.aspectRatio = `${width} / ${height}`;
   }
 
   async takePicture() {
@@ -112,6 +114,7 @@ class TagCamera {
   draw() {
     if (!this.shown) return;
     const context = this.canvas.getContext('2d');
+    if (this.sent) return context.drawImage(this.sent, 0, 0, this.canvas.width, this.canvas.height);
     const scale = this.canvas.width / this.width;
     context.drawImage(this.picture, 0, 0, this.canvas.width, this.canvas.height);
     context.lineWidth = 5;
@@ -134,5 +137,6 @@ class TagCamera {
       context.fillStyle = '#fff';
       context.fillText(name, x + 6, y);
     }
+    this.onPicture?.();
   }
 }
