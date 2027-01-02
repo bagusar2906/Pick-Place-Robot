@@ -415,7 +415,7 @@ def test_looks_at_every_shelf(planner, name):
         seen = []
         for stage in stages[:-1]:
             tool = room_pose(planner, base, stage["points"][-1]["q"])
-            _, slots = Vision().read_shelves(BLANK, tool)
+            _, slots, _ = Vision().read_shelves(BLANK, tool)
             in_rack = [i for i in slots if SLOTS[i].rack == name]
             assert len(in_rack) >= 6
             seen += in_rack
@@ -499,3 +499,18 @@ def test_piles_on_the_side_table(planner):
 
 def test_side_table_to_the_tray_and_back(planner):
     onto_tray_and_back(planner, on_side_table(SPOTS[3]), TRAY_SLOTS[1], [], PARKING["side table"])
+
+
+def test_gets_out_from_between_books_on_a_table():
+    """A robot stood still like this, with the gripper beside one book and another one where backing out ends."""
+    books = [
+        Place((0.83953, 5e-05, 0.705), -0.01989, flat=None, thickness=0.03),
+        Place((0.62945, 0.34882, 0.6185), 0.50995, flat='back', thickness=0.037),
+        Place((0.50924, -0.27734, 0.705), 2.44794, flat=None, thickness=0.04),
+        Place((0.6733822867442679, 0.0946377086528445, 0.705), 0.13962634015954636, flat=None, thickness=0.034),
+    ]
+    joints = np.array([3.311838, -0.911524, 1.755493, 5.439216, 1.605456, -1.570796])
+    planner = Planner(obstacles=books, base=[-0.01155, -0.00159, 0.00404])
+    assert not planner.is_free(joints)
+    path = planner._start(joints)
+    assert len(path) > 1 and planner.is_free(path[-1])

@@ -7,6 +7,8 @@ from the arm's joints, and the height of a standing book is known, so each tag c
 pixel's ray down to that height. The size of a cover's tag tells how high it is, and so what the book lies on.
 This needs no depth and has no mirror ambiguity.
 
+A spine whose tag cannot be read is known by its look, see spines.py.
+
 The camera on the base looks for the two tags on each rack and table. From where they appear in the
 picture follows where the robot is. That is relative to the rack it sees: if the rack is not quite where the
 map has it, the result is the place on the map from which things would look the same.
@@ -20,6 +22,7 @@ import cv2
 import numpy as np
 
 from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, RACK, SLOTS, TABLE, TABLES, from_table, tag_size, thickness_of, to_base
+from .spines import LIKELY, SURE, corners_in
 
 SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
 # The covers' tags are 60 mm wide. The camera sees them 0.2 mm smaller, which would make a pile seem 4 mm lower.
@@ -77,7 +80,9 @@ class Camera:
 
 
 class Vision:
-    def __init__(self):
+    def __init__(self, spines=None):
+        """`spines` is a SpineReader, or None to go by the tags alone."""
+        self.spines = spines
         self.cameras = {view: Camera(data) for view, data in VIEWS.items()}
         self.detectors = {}
         for view in self.cameras:
@@ -121,10 +126,12 @@ class Vision:
                 found[number] = book
         return [found[number] for number in sorted(found)]
 
-    def read_shelves(self, encoded, tool):
+    def read_shelves(self, encoded, tool, expected=None):
         """Which book stands where, from a picture of the camera on the gripper, whose frame in the room is `tool` (4 x 4).
 
-        Returns (detections, slots in view). A detection of a spine in a rack has the number of its slot.
+        Returns (detections, slots in view, unclear slots). A detection of a spine in a rack has the number of its slot. One without a tag to read that was known
+        by its look has "look": how sure that is, from 0 to 1. Where it cannot tell, the slot is unclear and not in view.
+        With `expected`, (number, position, yaw) of a standing book anywhere, it also tells by its look whether that one is there.
         """
         camera = self.cameras["wrist"]
         local = (SPINES - tool[:3, 3]) @ tool[:3, :3]  # in the tool frame
@@ -146,7 +153,31 @@ class Vision:
                 if off.min() < HALF_PITCH and size > tag_size(thickness_of(tag)) / 2:
                     found["slot"] = int(near[off.argmin()])
             detections.append(found)
-        return detections, near[room.all(axis=1)].tolist()
+        slots = near[room.all(axis=1)].tolist()
+        known = self._read_spines(encoded, tool, detections, slots, expected) if self.spines else slots
+        return detections, known, [slot for slot in slots if slot not in known]
+
+    def _read_spines(self, encoded, tool, detections, slots, expected):
+        """Adds the books that can only be told by their look. Returns the slots of which it is known what is in them."""
+        camera, image = self.cameras["wrist"], cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_COLOR)
+        full, tagged = {found["slot"] for found in detections if "slot" in found}, {found["id"] for found in detections}
+        wanted = [(slot, corners_in(camera, tool, SLOTS[slot].position, SLOTS[slot].yaw)) for slot in slots if slot not in full]
+        if expected and expected[0] not in tagged:
+            wanted.append((None, corners_in(camera, tool, *expected[1:])))
+        outlines = [pixels for _, pixels in wanted if pixels is not None]
+        answers = iter(self.spines.read(image, outlines))
+        guesses = [(slot, pixels, *next(answers)) for slot, pixels in wanted if pixels is not None]
+        known, named = set(full), set(tagged)
+        for slot, pixels, number, chance in sorted(guesses, key=lambda guess: -guess[3]):
+            confirmed = slot is None and number == expected[0] and chance >= LIKELY
+            if number and number not in named and (confirmed or slot is not None and chance >= SURE):
+                found = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist(), "look": round(chance, 3)}
+                detections.append(found if slot is None else found | {"slot": slot})
+                named.add(number)
+                known.add(slot)
+            elif not number and chance >= SURE:
+                known.add(slot)
+        return [slot for slot in slots if slot in known]
 
     def find_base(self, encoded, at=None):
         """Where the robot is, from a picture of the camera on its base.

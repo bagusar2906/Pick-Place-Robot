@@ -344,7 +344,13 @@ export async function makeBook({ length, height, cover_tag: coverTag, most }, { 
     labelGeometry(0.075, 0.075, [0, -out, coverTag], [1, 0, 0], [0, 0, 1], [0.5, 0.5, 1, 1]),
     labelGeometry(0.075, 0.075, [0, out, coverTag], [-1, 0, 0], [0, 0, 1], [0, 0, 0.5, 0.5])]), printed(canvas));
   labels.receiveShadow = true;
+  // What is left where the tag on the spine was, if somebody peels it off.
+  const bare = new THREE.Mesh(labelGeometry(tag, tag, [spine - 0.0004, 0, 0], [0, -1, 0], [0, 0, 1], [0, 0, 1, 1]),
+    new THREE.MeshStandardMaterial({ color: new THREE.Color(color).lerp(paper.color, 0.15), roughness: 0.9 }));
+  bare.receiveShadow = true;
+  bare.visible = false;
   const model = new THREE.Group();
-  model.add(cover, pages, labels);
+  model.bare = bare;
+  model.add(cover, pages, labels, bare);
   return model;
 }

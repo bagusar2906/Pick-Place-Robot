@@ -34,6 +34,7 @@ export class Team {
     // What is on the tables: book id -> { table, seen, last }, where `seen` is how a robot last saw it, or null if not, as it may be under another.
     // Then `last` is how it was before, if a robot ever saw it there.
     this.tabled = new Map();
+    this.unclear = new Set();   // places in the racks where the list has no book, but a robot could not see whether that is so
     this.reserved = new Map();  // slot index -> the robot that is taking a book there
     this.places = new Map();    // parking place -> the robot that is there or on its way there
     this.driving = null;        // the robot that may drive
@@ -115,6 +116,7 @@ export class Team {
   reset() {
     this.sim.reset();
     this.shelved.clear();
+    this.unclear.clear();
     for (const [slot, id] of this.sim.inventory) this.shelved.set(slot, id);
     this.listTables();
     for (const worker of this.workers) worker.reset();
@@ -552,7 +554,8 @@ export class Team {
     return `Done. ${count(this.shelved.size)} in the racks${names.some((name) => this.cell.isTable(name)) ? ` and ${onTable.size} in sight on the tables` : ''}. `
       + (hidden.length ? `Probably under others: ${list(hidden)}. ` : '')
       + (moved.length ? `Not where the list had them: ${list(moved)}.` : 'All are where the list has them.')
-      + (gone.length ? ` Not found: ${list(gone)}.` : '');
+      + (gone.length ? ` Not found: ${list(gone)}.` : '')
+      + (this.unclear.size ? ` Not clear what is in ${this.unclear.size === 1 ? 'one place' : `${this.unclear.size} places`}, so nothing goes there.` : '');
   }
 
   /** Sorts the books in `rack`, or in all racks if it is ''. Resolves to what was done, in words, or to null if stopped. */

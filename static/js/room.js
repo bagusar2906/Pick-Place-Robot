@@ -13,7 +13,10 @@ const DEGREES = 180 / Math.PI;
 export async function furnish(viewer, cell, count, canvasOf, hooks) {
   const robots = await Promise.all(PAINT.slice(0, count).map(() => loadRobot(cell.robot.height)));
   const sim = await createSimulation(robots, cell);
-  await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
+  await Promise.all(sim.books.map(async (book) => {
+    book.model = await makeBook(cell.book, book);
+    book.object.add(book.model);
+  }));
   viewer.scene.add(
     ...robots.map(({ base }) => base), ...cell.tables.map((at) => standRack(makeTable(cell.table), { angle: at.turn * DEGREES, position: [at.x, at.y] })),
     ...sim.books.map((book) => book.object), ...cell.realSides.map((side) => standRack(makeRack(cell), side)));

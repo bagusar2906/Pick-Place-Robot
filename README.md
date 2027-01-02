@@ -149,6 +149,27 @@ a tag counts as empty. At the end the page says which books were not where the l
 
 "Take stock of the left rack" does the same for one rack.
 
+## Books without a tag
+
+Labels fall off. **Peel off 5 tags** takes the tags off the spines of five books in the racks. The robots then tell those books by the look of their spines, with a
+small neural network that has learned the titles and the colours (`server/spines.py`). They use it in Take stock, before they grip a book and after
+they have put one down. What was recognised that way has a blue outline in the picture of the gripper's camera. A tag always counts for more, and where the
+network is less than 90 % sure it says nothing: the list then stays as it was, and if it has no book there, the robots put none there either. On the tables the robots still need the tags on the covers and the top edges, as those also tell where a book is.
+
+It knows only the 240 books of this room, which are made up. It learned them from pictures that the simulation took of racks in random order, in changing light, with the fingers
+in the way as they are at work. To train it again, for example after changing the titles, which takes about 40 minutes without a graphics card:
+
+```powershell
+.venv\Scripts\pip install -r requirements-train.txt
+.venv\Scripts\python -m tools.training.take_pictures
+.venv\Scripts\python -m tools.training.train
+```
+
+The last rounds of pictures are kept apart, and at the end `train` says how well the network does on those.
+With all tags hidden in them, it named 1,581 books in racks, 2 of them wrongly, mistook none for an empty place, and left 8 % of the places open. It confirmed the
+book in front of the gripper 282 times out of 283.
+The pictures go to `training/`, which is not committed. The server only needs the finished network, `static/assets/spines.onnx`, and OpenCV runs it.
+
 ## The tray
 
 Behind the arm is a tray for four standing books. When several are to go somewhere, the robot loads the tray, even from more than one
@@ -239,6 +260,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Finding things on the floor, and the robot's place, in what the scanner sees | `server/floor.py` |
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
+| Telling books by their spines | `server/spines.py`, trained by `tools/training` (PyTorch, only for that) |
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
 | Leading the robots through free-form requests | `server/foreman.py` (Gemini, OpenAI or Ollama) |
 | Order of moves for sorting, for one robot or more | `server/sort.py` |
@@ -293,7 +315,9 @@ A drive goes around what the scanner has `"seen"`, a list of up to 1000 points [
 with an `error` text and a `target` (`"take"`, `"put"`, `"floor"` if something is in the way, or null) that says which place is the trouble.
 
 `POST /api/detect?view=wrist` with a 960 x 720 JPEG or PNG returns `{"detections": [{"id", "name", "corners"}]}`.
-With `&joints=` (6 angles) and `&base=` (x, y, heading), separated by commas, a spine in a rack also has its `slot`, and `slots` lists all places in the picture.
+With `&joints=` (6 angles) and `&base=` (x, y, heading), separated by commas, a spine in a rack also has its `slot`, `slots` lists the places in the picture of which it knows what is in them,
+and `unclear` the others.
+One that was told by its look instead of its tag has `look`, how sure that is. With `&expect=` (number, x, y, z, yaw) it also tells whether that book is there, by its look if need be.
 With `&at=side table` as well, the picture is of that table, and each book on it has `position`, `yaw`, `flat`, `thickness`, `on_pile`, `on_table`, `table` and
 `size`: how large its tag is in the picture, in pixels. Of two pictures, trust the one where it is `on_table` and larger.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is

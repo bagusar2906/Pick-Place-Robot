@@ -64,7 +64,7 @@ export class Worker {
     this.isOnMap = mapOf(this.cell);
     machine.isBlocked = (poses) => this.isBlocked(poses);
     machine.onStage = (index) => { this.stageAt = this.shown + this.firstStage + index; };
-    cameras.wrist.query = () => ({ joints: machine.robot.angles.join(), base: machine.belief.join(), ...(this.over && { at: this.over }) });
+    cameras.wrist.query = () => ({ joints: machine.robot.angles.join(), base: machine.belief.join(), ...(this.over && { at: this.over }), ...(this.expected && { expect: this.expected.join() }) });
     this.reset();
   }
 
@@ -73,6 +73,7 @@ export class Worker {
     this.steady = null;    // where it has parked and not driven since. Then the arm need not fold in between
     this.isFresh = false;  // whether it has seen all of the table there as it is now
     this.over = null;      // the table it is looking at
+    this.expected = null;  // the book that should be in front of the gripper: its number, where it is, and how it is turned
     this.landmark = null;  // the table or rack by which it last found its place
     this.place = null;     // the parking place it takes up
     this.wants = null;     // the one it is waiting for
@@ -123,6 +124,20 @@ export class Worker {
     const seen = await camera.look();
     if (camera.error) throw new Error(camera.error);
     return seen;
+  }
+
+  /** Whether book `id` stands at `place`, in front of the gripper. Resolves to { isThere, seen }. Without a tag to read the server goes by the look of its spine. */
+  async check(id, place) {
+    const { machine: { belief: [bx, by, heading] }, cell } = this, onTray = cell.traySlots[place.tray], at = cell.slots[place.i ?? place.slot] ?? place;
+    const c = Math.cos(heading), s = Math.sin(heading);
+    this.expected = [id, ...(onTray ? [bx + c * onTray.x - s * onTray.y, by + s * onTray.x + c * onTray.y, onTray.z, heading + onTray.turn]
+      : at.position ? [...at.position, at.yaw] : [at.x, at.y, at.z, at.turn])];
+    try {
+      const seen = await this.look(this.cameras.wrist);
+      return { isThere: seen.some((d) => d.id === id), seen };
+    } finally {
+      this.expected = null;
+    }
   }
 
   requestPlan(body) { return post('/api/plan', { joints: this.machine.robot.angles, base: this.machine.belief, ...body }); }
@@ -558,12 +573,12 @@ export class Worker {
 
   /** Free slots, best first: a rack where no other robot works, the emptiest one, then the shelves and places that are easiest to see. */
   freeSlots(only) {
-    const { shelved, reserved } = this.team;
+    const { shelved, reserved, unclear } = this.team;
     const filled = (rack) => [...shelved.keys()].filter((i) => this.cell.slots[i].rack === rack).length;
     const costs = Object.fromEntries(this.cell.rack.sides.map(({ name }) => [name, filled(name) * 100 + this.isTaken(name) * 10000]));
     const cost = ({ rack, shelf, place: at }) => costs[rack] + SHELF_ORDER.indexOf(shelf) * 10 + PLACE_ORDER.indexOf(at);
     return this.cell.slots.map((slot, i) => ({ ...slot, i }))
-      .filter((slot) => !shelved.has(slot.i) && (reserved.get(slot.i) ?? this) === this && (!only || slot.rack === only))
+      .filter((slot) => !shelved.has(slot.i) && !unclear.has(slot.i) && (reserved.get(slot.i) ?? this) === this && (!only || slot.rack === only))
       .sort((a, b) => cost(a) - cost(b));
   }
 
@@ -657,8 +672,8 @@ export class Worker {
     const grip = stages.findIndex((stage) => stage.name === 'reach');
     if (!await this.play(stages, 0, grip)) return null;
     if (byFingers) {
-      const ahead = await this.look(cameras.wrist);
-      if (!ahead.some((d) => d.id === id)) {
+      const { isThere, seen: ahead } = await this.check(id, take);
+      if (!isThere) {
         forget();
         const other = ahead[0] ? `${team.nameOf(ahead[0].id)} instead of ${name}` : `no book where ${name} should be`;
         await this.goHome(seen);
@@ -713,7 +728,7 @@ export class Worker {
       if (!machine.held) enlist();  // stopped after it had let go
       return null;
     }
-    const placed = !byFingers || (await this.look(cameras.wrist)).some((d) => d.id === id);
+    const placed = !byFingers || (await this.check(id, target)).isThere;
     if (placed) enlist();
     if (!placed) throw new Error(`The gripper's camera does not see ${name} where it was put down.`);
     return target;
@@ -833,18 +848,21 @@ export class Worker {
     const { stages } = await this.requestPlan({ scan: name, others: this.othersThan(null, seen) });
     if (this.stopped) return false;
     this.showStages(stages);
-    const inView = new Set(), found = new Map();  // slot index -> book id
+    const inView = new Set(), unclear = new Set(), found = new Map();  // slot index -> book id
     for (let i = 0; i < stages.length; i++) {
       if (!await this.play(stages, i, i + 1)) return false;
       if (stages[i].name !== 'look') continue;
       for (const { id, slot } of await this.look(cameras.wrist)) if (slot !== undefined) found.set(slot, id);
       for (const slot of cameras.wrist.slots) inView.add(slot);
+      for (const slot of cameras.wrist.unclear) unclear.add(slot);
     }
     for (const slot of inView) team.shelved.delete(slot);
     for (const [slot, id] of found) {
       team.forget(id);  // it is not where the list had it
       team.shelved.set(slot, id);
     }
+    for (const slot of [...inView, ...found.keys()]) team.unclear.delete(slot);
+    for (const slot of unclear) if (!inView.has(slot) && !team.shelved.has(slot)) team.unclear.add(slot);
     return true;
   }
 }

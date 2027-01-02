@@ -101,6 +101,11 @@ async function main() {
       else sim.floor.addPerson();
     },
     clear: () => sim.floor.clear(),
+    peel() {
+      const names = sim.peel().map(({ title }) => title);
+      setStatus(names.length ? `Somebody peeled the tags off ${names.join(', ')}. The robots now have to know them by their spines.` : 'No tags are left.');
+    },
+    relabel: () => { for (const book of sim.books) book.isPeeled = false; },
   };
 
   let jobs = [];

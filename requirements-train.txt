@@ -1,0 +1,5 @@
+-r requirements.txt
+# only to train the network that tells books by their spines, see tools/training. Without a graphics card, get torch from
+# https://download.pytorch.org/whl/cpu with pip install torch --index-url, which is much smaller
+torch>=2.6
+onnx
