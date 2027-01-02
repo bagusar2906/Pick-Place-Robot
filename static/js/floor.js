@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { standRack } from './cell.js';
 
-const SCAN = { height: 0.07, rays: 360, range: 6, noise: 0.005 };  // m above the floor, rays per turn, m, m
+export const SCAN = { height: 0.07, rays: 360, range: 6, noise: 0.005 };  // m above the floor, rays per turn, m, m
 const BOX = { half: [0.2, 0.15], height: 0.3 };
 const PERSON = { radius: 0.17, speed: 0.6, patience: 2 };  // m, m/s, s
 const ROBOT_ROOM = 0.8;    // m from the middle of the robot at which a person stops
@@ -17,7 +17,7 @@ export class Floor {
     Object.assign(this, { robots, cell, things: [], visitors: [], time: 0, count: 0 });  // the visitors are those in library.js
     this.scans = new Map();          // robot -> { time, points } of its latest scan
     this.group = new THREE.Group();  // the models of the things
-    /** What the scanner can see of the racks and of the tables' legs, as line pieces [x, y, dx, dy]. */
+    /** What the scanner can see of the racks, the walls and the tables' legs, as line pieces [x, y, dx, dy]. */
     this.walls = cell.realSides.flatMap((side) => {
       const frame = standRack(new THREE.Object3D(), side);
       return cell.rackBoxes.filter(({ size, centre }) => Math.abs(centre[2] - SCAN.height) < size[2] / 2).flatMap(({ size, centre }) => {
@@ -25,6 +25,7 @@ export class Floor {
         return outline(at.x, at.y, frame.rotation.z, [size[0] / 2, size[1] / 2]);
       });
     });
+    for (const { x, y, half } of cell.wallPlaces) this.walls.push(...outline(x, y, 0, half));
     const { x: [x0, x1], y: [y0, y1] } = cell.table;
     for (const x of [x0 + 0.04, x1 - 0.04]) for (const y of [y0 + 0.04, y1 - 0.04]) {
       for (const table of cell.tables) {

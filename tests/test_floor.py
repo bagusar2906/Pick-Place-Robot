@@ -5,7 +5,7 @@ import pytest
 
 from server.cell import PARKING, TABLES, from_table
 from server.drive import OBSTACLES, drive
-from server.floor import RACK_FOOTPRINTS, THING_ROOM, find_base, find_things, obstacle
+from server.floor import SOLID_FOOTPRINTS, THING_ROOM, find_base, find_things, obstacle
 from server.planner import HOME, Planner, PlanningError
 
 BOX = ((-1.65, 0.95), 0.4, (0.2, 0.15))
@@ -20,7 +20,7 @@ def outline(centre, yaw, half):
 def scan(base, things=(), error=(0, 0, 0), noise=0.005):
     """What the scanner sees from `base`, put where a robot that is `error` off believes it is."""
     legs = [(leg, 0, (0.02, 0.02)) for name in TABLES for leg in from_table(name, [(x, y) for x in (0.54, 1.01) for y in (-0.46, 0.46)])]
-    walls = [wall for shape in (*RACK_FOOTPRINTS, *legs, *things) for wall in outline(*shape)]
+    walls = [wall for shape in (*SOLID_FOOTPRINTS, *legs, *things) for wall in outline(*shape)]
     rng, points = np.random.default_rng(1), []
     believed = np.add(base, error)
     for angle in np.radians(np.arange(360)):

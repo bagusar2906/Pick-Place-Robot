@@ -14,7 +14,7 @@ const STAGE_NAMES = {
 const DEGREES = 180 / Math.PI;
 const $ = (id) => document.getElementById(id);
 
-const viewer = createViewer($('view'), { eye: [3.6, -2.8, 8.6], target: [-3.6, -0.3, 0.3], extent: 5, light: [1.1, -0.5, 1.7] });
+const viewer = createViewer($('view'), { eye: [7.2, -8.2, 10.6], target: [-0.7, -1.5, 0.3], extent: 5, light: [1.1, -0.5, 1.7] });
 
 function setStatus(text, bad = false) {
   $('status').textContent = text;
@@ -402,10 +402,10 @@ async function main() {
   }
 
   /** What the people in the library do. */
-  function showLibrary({ isOpen, lent, borrowed, returned, visitors }) {
+  function showLibrary({ isOpen, lent, borrowed, returned, read, visitors }) {
     $('library').checked = isOpen;
     $('lent').hidden = !isOpen && !lent.size;
-    const text = `${count(lent.size)} lent now. ${isOpen ? `So far ${borrowed} borrowed, ${returned} returned.` : 'They come back once visitors are on again.'}`;
+    const text = `${count(lent.size)} with visitors now. ${isOpen ? `So far ${borrowed} borrowed, ${returned} returned, ${read} read here.` : 'They come back once visitors are on again.'}`;
     if ($('lent').textContent !== text) $('lent').textContent = text;
     team.library.showLabels();
     const lines = visitors.map((visitor) => team.library.describe(visitor)), key = lines.join();

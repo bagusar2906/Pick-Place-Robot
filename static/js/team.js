@@ -37,7 +37,7 @@ export class Team {
     this.tabled = new Map();
     this.unclear = new Set();   // places in the racks where the list has no book, but a robot could not see whether that is so
     this.reserved = new Map();  // slot index -> the robot that is taking a book there
-    this.places = new Map();    // parking place -> the robot that is there or on its way there
+    this.places = new Map();    // parking place -> the robot that is there or on its way there, or somebody who takes a book there, see library.js
     this.driving = null;        // the robot that may drive
     this.job = { stopped: false };
     this.doing = null;          // the job in hand, unless that is errands
@@ -248,7 +248,7 @@ export class Team {
   /** Makes the robots ready for something new, wherever they are. */
   makeReady() {
     this.driving = null;
-    this.places.clear();
+    for (const [name, holder] of this.places) if (!holder.isPerson) this.places.delete(name);
     this.reserved.clear();
     for (const worker of this.workers) {
       worker.clearStages();
@@ -312,7 +312,9 @@ export class Team {
       return best === worker || !ready.has(best);
     });
     const isFree = ({ book }) => this.carrierOf(book) === worker || !worker.isTaken(this.rackOf(book));
-    const isInSight = ({ book }) => this.isStored(book) || Boolean(this.tabled.get(book)?.seen?.on_table);
+    const isSeen = ({ book }) => this.isStored(book) || Boolean(this.tabled.get(book)?.seen?.on_table);
+    // At a table where no robot has seen any of them, such as that in the reading room, there is nothing to wait for.
+    const isInSight = (one) => isSeen(one) || !fits.some((other) => isSeen(other) && this.rackOf(other.book) === this.rackOf(one.book));
     const errand = fits.find((one) => isFree(one) && isInSight(one)) ?? fits.find(isFree) ?? fits[0];
     if (errand) this.queue = this.queue.filter((other) => other !== errand);
     return errand;

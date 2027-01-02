@@ -19,8 +19,13 @@
   "table": { "x": [0.5, 1.05], "y": [-0.5, 0.5], "top": 0.6, "thickness": 0.03 },
   "tables": [
     { "name": "main table", "angle": 0, "parking": [0, 0] },
-    { "name": "side table", "angle": 90, "parking": [0.9, 1.9] }
+    { "name": "side table", "angle": 90, "parking": [0.9, 1.9] },
+    { "name": "reading table", "angle": -90, "parking": [2.2, -3.5], "reading": true }
   ],
+  "walls": {
+    "thickness": 0.08, "height": 1.1,
+    "lines": [[0.8, -2.1, 1.4, -2.1], [3.0, -2.1, 3.6, -2.1], [0.8, -2.1, 0.8, -4.9], [3.6, -2.1, 3.6, -5.8], [0.8, -5.8, 3.6, -5.8]]
+  },
   "spots": { "radius": 0.76, "angles": [-32, -16, 0, 16, 32] },
   "piles": { "radius": 0.72, "angles": [-29, 29], "height": 0.225 },
   "rack": {

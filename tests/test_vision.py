@@ -253,7 +253,7 @@ def test_finds_books_on_the_side_table(vision, looks, see):
 def test_every_landmark_has_a_tag_of_its_own():
     tags = [tag for place in LANDMARKS.values() for tag in place]
     patterns = json.loads((Path(__file__).parent.parent / "static" / "assets" / "tags.json").read_text())
-    assert sorted(tags) == list(range(901, 921)) and len(patterns) == 921 and list(LANDMARKS["side table"]) == [919, 920]
+    assert sorted(tags) == list(range(901, 923)) and len(patterns) == 923 and list(LANDMARKS["side table"]) == [919, 920] and list(LANDMARKS["reading table"]) == [921, 922]
 
 
 @pytest.mark.parametrize("x", [0.6, 0.7, 0.8, 0.93])

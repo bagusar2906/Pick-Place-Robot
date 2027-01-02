@@ -7,7 +7,7 @@ import math
 
 import numpy as np
 
-from .cell import CELL, PARKING, RACKS, TABLE, TABLE_MIDDLES, TABLES
+from .cell import CELL, PARKING, RACKS, TABLE, TABLE_MIDDLES, TABLES, WALLS
 
 BASE = CELL["base"]
 SAMPLE_PERIOD = 0.05  # time between path points (s)
@@ -83,7 +83,7 @@ def _obstacles():
     for rack in RACKS:
         centre = rack.origin[:2] + rack.direction[:2] * size["depth"] / 2
         found.append(Obstacle(centre, rack.yaw, (size["depth"] / 2, size["width"] / 2), RACK_ROOM))
-    return found
+    return found + [Obstacle(centre, 0, half, RACK_ROOM) for centre, half in WALLS]
 
 
 OBSTACLES = _obstacles()

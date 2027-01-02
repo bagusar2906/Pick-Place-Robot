@@ -11,7 +11,7 @@ from pathlib import Path
 
 import cv2
 
-COUNT = 921
+COUNT = 923
 dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_1000)
 patterns = []
 for tag in range(COUNT):

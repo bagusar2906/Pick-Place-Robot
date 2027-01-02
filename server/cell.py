@@ -123,6 +123,7 @@ def _tray():
 TRAY_SLOTS, TRAY_BOX = _tray()
 TABLES = {table["name"]: (*map(float, table["parking"]), math.radians(table["angle"])) for table in CELL["tables"]}  # where the robot parks
 MAIN_TABLE = next(iter(TABLES))
+READING_TABLES = [table["name"] for table in CELL["tables"] if table.get("reading")]  # people read there. Nothing goes there unless somebody names it
 TABLE_BOXES = {name: Box((x, y, 0), yaw, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))
                for name, (x, y, yaw) in TABLES.items()}
 
@@ -134,6 +135,18 @@ def from_table(name, points):
 
 
 TABLE_MIDDLES = {name: from_table(name, [(sum(TABLE["x"]) / 2, sum(TABLE["y"]) / 2)])[0] for name in TABLES}
+
+
+def _walls():
+    """What the walls take up on the floor: (centre, half size) of each. They run along x or y."""
+    found = []
+    for x0, y0, x1, y1 in CELL["walls"]["lines"]:
+        half = CELL["walls"]["thickness"] / 2
+        found.append((((x0 + x1) / 2, (y0 + y1) / 2), (abs(x1 - x0) / 2 + half, abs(y1 - y0) / 2 + half)))
+    return found
+
+
+WALLS = _walls()
 
 
 def table_at(position):

@@ -7,7 +7,7 @@ import math
 import cv2
 import numpy as np
 
-from .cell import CELL, RACKS, TABLE, TABLE_MIDDLES, TABLES, from_table
+from .cell import CELL, RACKS, TABLE, TABLE_MIDDLES, TABLES, WALLS as ROOM_WALLS, from_table
 from .drive import BASE, Obstacle, RoundedObstacle
 
 THING_ROOM = BASE["folded_radius"] + 0.05  # m from the middle of the robot to an unknown thing: it may be as high as the arm
@@ -26,22 +26,23 @@ SEARCH = [(*MOST_SLIP, (6, 6, 7), 0.1), (0.08, 0.04, (2, 2, 2), 0.06), (0.04, 0.
 
 
 def _footprints():
-    """What the map has on the floor: (centre, yaw, half size) of the racks from their plinths on, and of the tables."""
+    """What the map has on the floor: (centre, yaw, half size) of the racks from their plinths on and the walls, and of the tables."""
     size = CELL["rack"]
     depth = size["depth"] - PLINTH
     found = [(rack.origin[:2] + rack.direction[:2] * (PLINTH + depth / 2), rack.yaw, (depth / 2, size["width"] / 2)) for rack in RACKS]
+    found += [(np.array(centre), 0.0, half) for centre, half in ROOM_WALLS]
     half = [(high - low) / 2 for low, high in (TABLE["x"], TABLE["y"])]
     return found, [(TABLE_MIDDLES[name], yaw, half) for name, (_, _, yaw) in TABLES.items()]
 
 
-RACK_FOOTPRINTS, TABLE_FOOTPRINTS = _footprints()
-KNOWN = [Obstacle(centre, yaw, np.add(half, SLACK)) for centre, yaw, half in (*RACK_FOOTPRINTS, *TABLE_FOOTPRINTS)]
+SOLID_FOOTPRINTS, TABLE_FOOTPRINTS = _footprints()
+KNOWN = [Obstacle(centre, yaw, np.add(half, SLACK)) for centre, yaw, half in (*SOLID_FOOTPRINTS, *TABLE_FOOTPRINTS)]
 
 
 def _walls():
-    """The outlines of the racks as line pieces: starts and ends, n x 2 each."""
+    """The outlines of the racks and the walls as line pieces: starts and ends, n x 2 each."""
     starts, ends = [], []
-    for centre, yaw, half in RACK_FOOTPRINTS:
+    for centre, yaw, half in SOLID_FOOTPRINTS:
         outline = Obstacle(centre, yaw, half)
         corners = [centre + outline.half * (a, b) @ outline.axes for a, b in ((-1, -1), (-1, 1), (1, 1), (1, -1))]
         starts += corners

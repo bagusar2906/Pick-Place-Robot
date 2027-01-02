@@ -85,14 +85,18 @@ when any table will do, a robot takes the one where the other is not.
 
 ## The library
 
-The switch **Visitors borrow and return books** turns this on and off. It is off at first. With it on, people come in. They walk up to the far side of a table, hand in a book, ask for another one, or both. What they bring goes to
+The switch **Visitors borrow, return and read books** turns this on and off. It is off at first. With it on, people come in. They walk up to the far side of a table, hand in a book, ask for another one, or both. What they bring goes to
 the racks, and what they want comes to their table (`static/js/library.js`). Somebody else comes in as soon as fewer errands are open than the robots
 and two more, so the robots always have something to do. At most two people stand at each table, and no more come to one that has five books.
 
-- The text over each person's head, and the list in the panel, say what they want, borrowed, bring back or returned. The robots' cameras do not see that text.
+- About a third of them are readers. They come in through the side door of the reading room, take a book out of a rack themselves, sit down with it at the
+  table there for about a minute, and leave it on the table. A robot drives in through the wide door and takes it back to a rack.
+- A reader waits outside the side door until there is a rack where no robot works, and then no robot goes there until they have their book. Readers walk around the robots.
+- Robots bring nothing to the reading table unless you name it, as in "bring the chess book to the reading table". At most two people read at a time.
+- The text over each person's head, and the list in the panel, say what they want, borrowed, bring back, returned or read. The robots' cameras do not see that text.
 - At first all borrow. The more books are lent, the more people bring one back. On average about ten are lent.
 - The books that lie on the tables when you switch it on go to the racks too, to make space. Books that you ask for later stay where you have them brought.
-- What people want goes before what only has to be put away.
+- What people want goes before what only has to be put away, unless that has waited for a minute and a half.
 - People reach onto a table only while no robot works there, as the robots rely on what they saw. Each looks at the table again when it gets there.
 - Your own jobs go on as usual. One for all robots, such as **Sort**, waits for the errands before it, and the people wait for it.
 - If the robots fail twice to bring a book, the person leaves without it. A robot that still holds a book after a failure puts it away by itself while the visitors are on.
@@ -308,7 +312,8 @@ Good to know:
 - The scanner only minds the base while it drives. The arm does not stop for people beside a parked robot.
 - The robots do not look out for each other's arms. They keep clear by staying apart.
 - Things on the floor are not solid in the physics. Nothing but the scanner keeps the robot from driving through them.
-- The scanner takes anything within 15 cm of a rack or a table on the map for part of it (25 cm while it watches the way).
+- On a drive the robot remembers for half a minute what it saw and a rack hides now, or it would turn back and forth between two people.
+- The scanner takes anything within 15 cm of a rack, a wall or a table on the map for part of it (25 cm while it watches the way).
 - Joint speeds are limited to about half of what a real UR5e can do. This is a simulation, not a controller for a real robot.
 
 ## API

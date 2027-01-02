@@ -2,8 +2,8 @@
 import * as THREE from 'three';
 import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
-import { makeBase, makeBook, makeLandmarks, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
-import { Library } from './library.js';
+import { makeBase, makeBook, makeLandmarks, makeRack, makeSuctionCup, makeStool, makeTable, makeTray, makeWalls, standRack } from './cell.js';
+import { Library, SEAT, seatsOf } from './library.js';
 import { createSimulation } from './simulation.js';
 import { Team } from './team.js';
 
@@ -28,7 +28,11 @@ export async function furnish(viewer, cell, count, canvasOf, hooks) {
   });
   const marked = [first, ...cell.realSides.map((side) => ({ ...side, side: cell.landmarks.rack })), ...more];
   viewer.scene.add(...await Promise.all(marked.map(async (at, i) => standRack(await makeLandmarks(cell.landmarks, i, at.side), at))));
-  viewer.scene.add(sim.floor.group);
+  viewer.scene.add(sim.floor.group, makeWalls(cell), ...seatsOf(cell).map(({ x, y }) => {
+    const stool = makeStool(SEAT);
+    stool.position.set(x, y, 0);
+    return stool;
+  }));
   const cameras = await createCameras(viewer, robots, canvasOf);
   const team = new Team(sim, cell, cameras, PAINT.map(({ lines }) => lines), hooks);
   team.library = new Library(sim, team);

@@ -1,6 +1,7 @@
 // What one robot does: find its place, drive, and carry a book. It uses only what its cameras and its scanner saw, and
 // the lists of what was put where. Who does what, and who may go where, is in team.js.
 import * as THREE from 'three';
+import { SCAN } from './floor.js';
 
 const PILE_LIFT = 0.002;
 const SPOT_GAP = 0.17;   // m between a free spot on a table and the next book
@@ -17,6 +18,8 @@ const ROOM = 0.57;       // m from the middle of the base that have to stay free
 const ON_MAP = 0.25;     // m around the racks and the tables in which the scanner sees those
 const TURNED = 0.2;      // rad that it turns without checking, before a long way
 const LONG = 1.2;        // m that the robot drives straight without checking by its scanner where it is
+const RAY = Math.cos(Math.PI / 180);  // of the angle between two directions in which the scanner measures
+const MEMORY = 30;       // s for which the robot minds what it saw on a drive but cannot see from where it is now
 const PATIENCE = 20;     // s to wait for something to get out of the way
 const GLANCE = 0.3;      // s between looks at whether the other robot has made room
 const SHELF_ORDER = [3, 2, 4, 1, 5], PLACE_ORDER = [3, 4, 2, 5, 1, 6];  // the easiest to see come first
@@ -40,9 +43,10 @@ export async function post(url, body) {
   throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things, slow: reply.slow });
 }
 
-/** Whether a point on the floor belongs to the racks or the tables of the map. */
-function mapOf({ table, tableMiddles, rack }) {
+/** Whether a point on the floor belongs to the racks, the walls or the tables of the map. */
+function mapOf({ table, tableMiddles, rack, wallPlaces }) {
   const mapped = [
+    ...wallPlaces.map((wall) => ({ ...wall, turn: 0 })),
     ...tableMiddles.map((at) => ({ ...at, half: [(table.x[1] - table.x[0]) / 2, (table.y[1] - table.y[0]) / 2] })),
     ...rack.sides.map(({ angle, position: [x, y] }) => {
       const turn = angle / DEGREES, middle = rack.depth / 2;
@@ -231,7 +235,7 @@ export class Worker {
   /** Whether the other robot is at a parking place, or on its way there. */
   isTaken(name) { return this.others.some(({ heading }) => heading !== null && this.cell.areClose(heading, name)) || Boolean(this.holderOf(name)); }
 
-  /** The other robot, if it has a parking place that is too close to this one to work at both. */
+  /** The other robot, or the person, if they have a parking place that is too close to this one to work at both. */
   holderOf(name) { return [...this.team.places].find(([taken, worker]) => worker !== this && this.cell.areClose(taken, name))?.[1]; }
 
   /** Whether the other robot waits for this one to leave. */
@@ -243,7 +247,7 @@ export class Worker {
     this.wants = name;
     try {
       for (let holder; (holder = this.holderOf(name));) {
-        this.say(`Waiting for robot ${holder.number} to leave the ${titleOf(name)}…`);
+        this.say(`Waiting for ${holder.isPerson ? holder.name : `robot ${holder.number}`} to leave the ${titleOf(name)}…`);
         // If each wants to go where the other is, the second robot makes room.
         if (!await (this.isInTheWay && this.index > holder.index ? this.stepAside() : this.pause())) return false;
       }
@@ -309,6 +313,22 @@ export class Worker {
   scanRoom() {
     const [x, y, heading] = this.machine.belief, c = Math.cos(heading), s = Math.sin(heading);
     return this.team.sim.floor.scan(this.machine.robot).map(([a, b]) => [x + c * a - s * b, y + s * a + c * b]);
+  }
+
+  /**
+   * What the scanner sees, with the things in `before` that it saw earlier on this drive: [{ point, at }]. Without those the robot would turn back from
+   * somebody, forget them once a rack hides them, and come again, for ever. What it can see to be gone is left out. The other robot
+   * tells where it is, so that is not kept. Returns { points, known, hidden }, the last of which is how many it only remembers.
+   */
+  recall(before) {
+    const points = this.scanRoom(), { time } = this.team.sim, [x, y] = this.machine.belief;
+    const way = ([a, b]) => Math.atan2(b - y, a - x), off = ([a, b]) => Math.hypot(a - x, b - y);
+    const rays = points.map((point) => [way(point), off(point)]);
+    const isHidden = (point) => rays.some(([angle, length]) => Math.cos(angle - way(point)) > RAY && length < off(point) - 0.2);
+    const old = before.filter(({ point, at }) => time - at < MEMORY && (off(point) > SCAN.range || isHidden(point)));
+    const isRobot = (point) => this.others.some(({ machine: { belief } }) => Math.hypot(point[0] - belief[0], point[1] - belief[1]) < ROOM);
+    const fresh = points.filter((point) => !this.isOnMap(point) && !isRobot(point)).map((point) => ({ point, at: time }));
+    return { points: [...points, ...old.map(({ point }) => point)], known: [...old, ...fresh], hidden: old.length };
   }
 
   isBlocked(poses) {
@@ -390,10 +410,12 @@ export class Worker {
   /** Drives to a base pose, around what is in the way. Resolves to false if stopped. */
   async driveTo(pose, seen) {
     const doing = this.text;
-    for (let waited = 0; ;) {
+    for (let waited = 0, known = []; ;) {
       let trouble = null;
+      const now = this.recall(known);
+      known = now.known;
       try {
-        const { stages, things, base } = await this.planDrive(pose, seen, this.scanRoom());
+        const { stages, things, base } = await this.planDrive(pose, seen, now.points);
         if (this.stopped) return false;
         this.machine.belief = base;
         const drive = stages.at(-1), leg = this.firstLeg(drive.points);
@@ -411,6 +433,8 @@ export class Worker {
         waited += 1;
       } catch (e) {
         if (e.target !== 'floor') throw e;
+        known = [];
+        if (now.hidden) continue;  // what it remembers may have gone
         this.showWay([], e.things);
         trouble = e;
       }
@@ -582,10 +606,10 @@ export class Worker {
       .sort((a, b) => cost(a) - cost(b));
   }
 
-  /** Puts places on the tables in order: first where the robot is, last where the other one is. Without those that are not on the table `only`, if given. */
+  /** Puts places on the tables in order: first where the robot is, last where the other one is. Only those on the table `only`, if given, else none where people read. */
   byTable(places, only) {
     const cost = ({ table }) => (table === this.place ? 0 : this.isTaken(table) ? 2 : 1);
-    return places.filter(({ table }) => !only || table === only).sort((a, b) => cost(a) - cost(b));
+    return places.filter(({ table }) => (only ? table === only : !this.cell.isForReading(table))).sort((a, b) => cost(a) - cost(b));
   }
 
   /** Free places for a standing book, on any table or `only` on one. With `roomy`, those furthest from everything come first. */

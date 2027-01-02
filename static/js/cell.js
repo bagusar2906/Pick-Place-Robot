@@ -37,7 +37,12 @@ export async function loadCell(room) {
   cell.realSlots = slotsOf(cell.realSides);
 
   /** The tables, as the robot sees them from where it parks: { name, x, y, turn }. */
-  cell.tables = tables.map(({ name, angle, parking: [x, y] }) => ({ name, x, y, turn: radians(angle) }));
+  cell.tables = tables.map(({ name, angle, parking: [x, y], reading = false }) => ({ name, x, y, turn: radians(angle), reading }));
+  /** Whether people read at a table. Nothing is brought there unless somebody names it. */
+  cell.isForReading = (name) => cell.tables.some((at) => at.name === name && at.reading);
+  /** What the walls take up on the floor: { x, y, half }. They run along x or y. */
+  const thick = cell.walls.thickness / 2;
+  cell.wallPlaces = cell.walls.lines.map(([x0, y0, x1, y1]) => ({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, half: [Math.abs(x1 - x0) / 2 + thick, Math.abs(y1 - y0) / 2 + thick] }));
   /** A place in the frame of a table, in the room. */
   cell.fromTable = ({ x, y, turn }, place) => {
     const c = Math.cos(turn), s = Math.sin(turn);
@@ -182,6 +187,22 @@ export function makeTable({ x: [x0, x1], y: [y0, y1], top, thickness }) {
     }
   }
   return model;
+}
+
+/** The walls of the reading room. */
+export function makeWalls({ wallPlaces, walls: { height } }) {
+  const paint = new THREE.MeshStandardMaterial({ color: 0xd9dde8, roughness: 0.9 });
+  return new THREE.Group().add(...wallPlaces.map(({ x, y, half: [a, b] }) => box([2 * a, 2 * b, height], [x, y, height / 2], paint)));
+}
+
+/** Something to sit on. */
+export function makeStool(height) {
+  const wood = new THREE.MeshStandardMaterial({ color: 0xa9794a, roughness: 0.7 }), round = (radius, tall, z) => {
+    const mesh = shadows(new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, tall, 24).rotateX(Math.PI / 2), wood));
+    mesh.position.z = z;
+    return mesh;
+  };
+  return new THREE.Group().add(round(0.17, 0.04, height - 0.02), round(0.035, height - 0.04, (height - 0.04) / 2), round(0.14, 0.02, 0.01));
 }
 
 /** The wheeled base and the column that the arm stands on, with the robot's `number` if it has one. Returns { model, wheels: [left, right] }. */

@@ -14,7 +14,7 @@ import uuid
 import aiohttp
 
 from .ask import MOST_ON_TABLE, NotUnderstood, check, describe
-from .cell import RACKS, TABLES
+from .cell import RACKS, READING_TABLES, TABLES
 
 log = logging.getLogger("foreman")
 
@@ -37,7 +37,7 @@ RACK_NAMES = [rack.name for rack in RACKS]
 SYSTEM = f"""You are the foreman of two robots that carry books in a room. You get a request in plain words and have the robots carry it out with the functions.
 
 - There are tables ({", ".join(TABLES)}) and racks ({", ".join(RACK_NAMES)}). Each rack holds 30 books, a table about {MOST_ON_TABLE}. The racks are almost full.
-- "table" means any of the tables and "racks" any of the racks. Bringing a book to somebody means taking it to "table". "tray" means that a robot has the book with it.
+- "table" means any of the tables and "racks" any of the racks. Bringing a book to somebody means taking it to "table". People read at the {" and the ".join(READING_TABLES)}: take books there only if the request names it. "tray" means that a robot has the book with it.
 - Titles are subjects. A title with a numeral is a further volume on the same subject.
 - Functions that you call together are carried out one after the other, in that order. Put all books for one place into one call, as the robots share them.
 - Every function but list_books takes the robots minutes. Do no more than the request needs, and choose few books if it leaves the number open.

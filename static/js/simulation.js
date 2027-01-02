@@ -120,6 +120,8 @@ class Simulation {
       for (const { size, centre } of cell.rackBoxes) this.addSolid(size, centre, frame);
     }
 
+    for (const { x, y, half: [a, b] } of cell.wallPlaces) this.addSolid([2 * a, 2 * b, cell.walls.height], [x, y, cell.walls.height / 2]);
+
     const { length, height } = cell.book;
     this.books = makeBooks(cell.slots.length, cell.book).map((info) => {
       const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCcdEnabled(true));

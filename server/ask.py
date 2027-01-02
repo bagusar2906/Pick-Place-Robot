@@ -10,7 +10,7 @@ for any of them, or the name of a table or a rack, for "move" also "racks": any 
 import logging
 import re
 
-from .cell import RACKS, TABLES
+from .cell import RACKS, READING_TABLES, TABLES
 
 log = logging.getLogger("ask")
 
@@ -199,7 +199,7 @@ def check(actions, books):
             continue
         if action["do"] != "move" or action["to"] not in ("table", "racks", *TABLES, *RACK_NAMES) or not action["books"] or not numbers.issuperset(action["books"]):
             raise NotUnderstood(f"That is not something the robot can do. {EXAMPLES}")
-        most = {"table": MOST_ON_TABLE * len(TABLES)}.get(action["to"], MOST_ON_TABLE)
+        most = {"table": MOST_ON_TABLE * (len(TABLES) - len(READING_TABLES))}.get(action["to"], MOST_ON_TABLE)
         if is_on(action["to"], "table") and len(action["books"]) > most:
             raise NotUnderstood(f"That would be {len(action['books'])} books. There is room for about {most}.")
     return actions
@@ -228,7 +228,7 @@ SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot 
 the racks ({", ".join(RACK_NAMES)}), drive to one of these places, take stock, and sort the racks.
 
 - "move" takes books, given by their ids from the list, to one of the tables or racks, to "table" when any table will do, or to "racks" when any rack will do. \
-Bringing a book to somebody means taking it to "table".
+Bringing a book to somebody means taking it to "table". People read at the {" and the ".join(READING_TABLES)}: take books there only if the request names it.
 - "drive" only sends the robot somewhere. Its books are empty.
 - "check" takes stock: the robot looks at every shelf of one rack, or of all with "racks", to learn which book is where. Its books are empty.
 - "sort" puts the books of one rack, or of all with "racks", in order `by` "title" or "color". Its books are empty. It takes long.
