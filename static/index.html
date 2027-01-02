@@ -37,80 +37,103 @@
       </figure>
     </div>
     <div id="shelf-tip" role="tooltip" hidden><strong></strong><span></span></div>
+    <button id="toggle-panel" aria-expanded="true" aria-controls="panel">Hide panel</button>
+    <button id="stop-here" class="primary" hidden>Stop</button>
   </main>
-  <aside>
-    <h1>Book-shelving robot</h1>
-    <p class="hint">UR5e arms on wheeled bases carry books between piles on two tables and eight bookcases around the room, two rows of them at the back, and find them by their ArUco tags. Their wheels slip, so they find their own place by the tags on the racks and the tables. A suction cup stands books up and lays them down. The robots share the work, and drive around each other and what stands on the floor. Drag a book to move it on a table or onto a pile. Drag anywhere else to look around.</p>
+  <aside id="panel">
+    <div id="controls">
+      <h1>Book-shelving robot</h1>
+      <p class="hint">UR5e arms on wheeled bases carry books between piles on two tables and eight bookcases around the room, two rows of them at the back, and find them by their ArUco tags. Their wheels slip, so they find their own place by the tags on the racks and the tables. A suction cup stands books up and lays them down. The robots share the work, and drive around each other and what stands on the floor. Drag a book to move it on a table or onto a pile. Drag anywhere else to look around.</p>
 
-    <label class="choice"><span>Robots</span>
-      <select id="robot-count"><option value="2">two</option><option value="1">one</option></select>
-    </label>
-    <div id="robots" role="radiogroup" aria-label="Robot to show and to send"></div>
+      <label class="choice"><span>Robots</span>
+        <select id="robot-count"><option value="2">two</option><option value="1">one</option></select>
+      </label>
+      <div id="robots" role="radiogroup" aria-label="Robot to show and to send"></div>
 
-    <h2>Ask the robot</h2>
-    <form id="ask" class="ask">
-      <input id="wish" type="text" maxlength="500" autocomplete="off" placeholder="Bring me the chess book" aria-label="What should the robot do?">
-      <button id="send">Ask</button>
-    </form>
-    <p id="said" role="status"></p>
-    <p class="hint">Also “put the physics books in the left rack”, “bring me two red books”, “sort the left rack by colour” or “clear the side table”.</p>
+      <details open data-fold="ask">
+        <summary><h2>Ask the robot</h2></summary>
+        <form id="ask" class="ask">
+          <input id="wish" type="text" maxlength="500" autocomplete="off" placeholder="Bring me the chess book" aria-label="What should the robot do?">
+          <button id="send">Ask</button>
+        </form>
+        <p id="said" role="status"></p>
+        <p class="hint">Also “put the physics books in the left rack”, “bring me two red books”, “sort the left rack by colour” or “clear the side table”.</p>
+      </details>
 
-    <h2>Books</h2>
-    <p class="hint" id="count"></p>
-    <ul id="seen"></ul>
-    <div class="row stock">
-      <button id="stock">Take stock</button>
-      <button id="mix">Mix up books</button>
+      <details open data-fold="books">
+        <summary><h2>Books</h2></summary>
+        <p class="hint" id="count"></p>
+        <ul id="seen"></ul>
+        <div class="row stock">
+          <button id="stock">Take stock</button>
+          <button id="mix">Mix up books</button>
+        </div>
+        <div class="row stock">
+          <select id="sort-rack" aria-label="What to sort"><option value="">all racks</option></select>
+          <select id="sort-by" aria-label="Sort by"><option value="title">by title</option><option value="color">by colour</option></select>
+          <button id="sort">Sort</button>
+        </div>
+        <label class="choice"><span>Put books in</span>
+          <select id="rack"><option value="">any rack</option></select>
+        </label>
+        <label class="choice"><span>Bring books to</span>
+          <select id="table"><option value="">any table</option></select>
+        </label>
+        <label class="choice"><span>Leave them there</span>
+          <select id="table-mode"><option value="pile">in piles</option><option value="stand">standing</option></select>
+        </label>
+        <div class="row" id="moves">
+          <button id="to-racks" class="primary" disabled>Fill the racks</button>
+          <button id="to-table" disabled>Bring 5 books</button>
+        </div>
+      </details>
+
+      <details open data-fold="plan">
+        <summary><h2>Plan</h2></summary>
+        <ol id="stages"></ol>
+      </details>
+
+      <details open data-fold="positions">
+        <summary><h2>Real positions on the tables</h2></summary>
+        <div class="fields" id="fields">
+          <span></span><span>x (cm)</span><span>y (cm)</span><span>turn (°)</span>
+        </div>
+      </details>
+
+      <details open data-fold="drive">
+        <summary><h2>Drive to</h2></summary>
+        <div class="row" id="drives"></div>
+        <p class="hint" id="where"></p>
+        <button id="push">Push the robot</button>
+      </details>
+
+      <details open data-fold="floor">
+        <summary><h2>In the way</h2></summary>
+        <div class="row">
+          <button id="add-box">Add a box</button>
+          <button id="person">Let somebody walk</button>
+          <button id="clear-floor">Clear the floor</button>
+        </div>
+        <p class="hint" style="margin-top:8px">The laser scanners in the bases see the red dots. Drag a box or the person anywhere, also in front of a moving robot.</p>
+      </details>
+
+      <details open data-fold="arm">
+        <summary><h2>Arm</h2></summary>
+        <div id="joints"></div>
+        <div class="row">
+          <button id="gripper">Close gripper</button>
+          <button id="home">Go home</button>
+          <button id="reset">Reset scene</button>
+        </div>
+      </details>
+
+      <p class="hint" style="margin-top:24px"><a href="/messaging">Messaging demo</a></p>
     </div>
-    <div class="row stock">
-      <select id="sort-rack" aria-label="What to sort"><option value="">all racks</option></select>
-      <select id="sort-by" aria-label="Sort by"><option value="title">by title</option><option value="color">by colour</option></select>
-      <button id="sort">Sort</button>
+    <div id="live">
+      <button id="stop" class="primary" hidden>Stop</button>
+      <div id="status" role="status">Loading the robot…</div>
+      <p class="hint" id="queue" role="status"></p>
     </div>
-    <label class="choice"><span>Put books in</span>
-      <select id="rack"><option value="">any rack</option></select>
-    </label>
-    <label class="choice"><span>Bring books to</span>
-      <select id="table"><option value="">any table</option></select>
-    </label>
-    <label class="choice"><span>Leave them there</span>
-      <select id="table-mode"><option value="pile">in piles</option><option value="stand">standing</option></select>
-    </label>
-    <div class="row" id="moves">
-      <button id="to-racks" class="primary" disabled>Fill the racks</button>
-      <button id="to-table" disabled>Bring 5 books</button>
-    </div>
-    <button id="stop" class="primary" hidden>Stop</button>
-    <div id="status" role="status">Loading the robot…</div>
-    <p class="hint" id="queue" role="status"></p>
-    <ol id="stages"></ol>
-
-    <h2>Real positions on the tables</h2>
-    <div class="fields" id="fields">
-      <span></span><span>x (cm)</span><span>y (cm)</span><span>turn (°)</span>
-    </div>
-
-    <h2>Drive to</h2>
-    <div class="row" id="drives"></div>
-    <p class="hint" id="where"></p>
-    <button id="push">Push the robot</button>
-
-    <h2>In the way</h2>
-    <div class="row">
-      <button id="add-box">Add a box</button>
-      <button id="person">Let somebody walk</button>
-      <button id="clear-floor">Clear the floor</button>
-    </div>
-    <p class="hint" style="margin-top:8px">The laser scanners in the bases see the red dots. Drag a box or the person anywhere, also in front of a moving robot.</p>
-
-    <h2>Arm</h2>
-    <div id="joints"></div>
-    <div class="row">
-      <button id="gripper">Close gripper</button>
-      <button id="home">Go home</button>
-      <button id="reset">Reset scene</button>
-    </div>
-    <p class="hint" style="margin-top:24px"><a href="/messaging">Messaging demo</a></p>
   </aside>
 </body>
 </html>

@@ -357,6 +357,28 @@ async function main() {
     $('toggle-cameras').textContent = $('cameras').hidden ? 'Show cameras' : 'Hide cameras';
   });
 
+  // What is folded in the panel stays so over a reload.
+  const folded = new Set((localStorage.getItem('folded') ?? '').split(','));
+  const fold = (name, isFolded) => {
+    if (isFolded) folded.add(name);
+    else folded.delete(name);
+    localStorage.setItem('folded', [...folded].filter(Boolean).join());
+  };
+  for (const section of document.querySelectorAll('[data-fold]')) {
+    section.open = !folded.has(section.dataset.fold);
+    section.addEventListener('toggle', () => fold(section.dataset.fold, !section.open));
+  }
+  const showPanel = (isShown) => {
+    show($('toggle-panel'), $('panel'), isShown);
+    $('toggle-panel').textContent = isShown ? 'Hide panel' : 'Show panel';
+  };
+  showPanel(!folded.has('panel'));
+  $('toggle-panel').addEventListener('click', () => {
+    showPanel($('panel').hidden);
+    fold('panel', $('panel').hidden);
+  });
+  $('stop-here').addEventListener('click', () => team.stop());
+
   // --- every frame ----------------------------------------------------------------
 
   const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
@@ -403,6 +425,7 @@ async function main() {
     }
     showPlan(selected);
     $('stop').hidden = !busy;
+    $('stop-here').hidden = !busy || !$('panel').hidden;
     $('gripper').textContent = machine.held && machine.sucking ? 'Let go' : machine.gripperClosed ? 'Open gripper' : 'Close gripper';
     const [x, y, heading] = machine.belief;
     const { shift, turn } = machine.error(landmark ?? cell.tables[0].name);

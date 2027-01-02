@@ -48,6 +48,7 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
   A robot that had the book in its gripper by then holds it until you press **Open gripper** or **Let go** with that robot chosen. Then it takes the next one.
   Moving the arm by hand, the gripper's button and **Reset scene** stop the robots first. A push comes when the robot drives with its arm folded.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
+- Click a heading in the panel to fold that part, **Hide panel** to give the whole window to the scene. The page remembers both. **Stop** stays in reach either way.
 - Point at a bookshelf to see its number, its name and how full it is. They are numbered in the order of `rack.sides` in `static/assets/cell.json`.
 - Drag a book to move it on a table, to the other one, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
