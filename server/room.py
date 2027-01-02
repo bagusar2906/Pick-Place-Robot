@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
+from .activity import Activity
+
 log = logging.getLogger("server.room")
 
 START_TIMEOUT = 60        # s for the browser to open the room
@@ -45,6 +47,7 @@ class Room:
         self.pages = {}         # connection -> what is still to be sent to it
         self.trouble = ""       # why there is no room
         self.opened = asyncio.Event()
+        self.ai = Activity(self.tell_pages)
 
     # --- connections ----------------------------------------------------------------
 
@@ -100,6 +103,7 @@ class Room:
     async def serve_page(self, ws):
         waiting = self.pages[ws] = asyncio.Queue(MOST_WAITING)
         waiting.put_nowait(self.news())
+        waiting.put_nowait(self.ai.news())
 
         async def send():
             while True:

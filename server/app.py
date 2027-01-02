@@ -21,9 +21,10 @@ from aiohttp.web_fileresponse import CONTENT_TYPES
 from .ask import RACK_NAMES, NotUnderstood, ask, check, claude, describe, understand
 from .cell import SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .floor import find_base, find_things, moved
-from .foreman import TooSlow, foreman, lead, read_talk
+from .foreman import Ollama, TooSlow, foreman, lead, read_talk
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
+from .question import MODEL as QUESTION_MODEL, Evidence, answer_question, read_question
 from .room import Room
 from .spines import MODEL, SpineReader
 from .sort import NoRoom, Tray, share_moves
@@ -46,6 +47,8 @@ FOREMAN = web.AppKey("foreman", object)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
 ROOM = web.AppKey("room", Room)
+EVIDENCE = web.AppKey("evidence", Evidence)
+EYES = web.AppKey("eyes", object)
 STATE = web.AppKey("state", dict)
 STATE_FILE = web.AppKey("state_file", object)
 STATE_PARTS = {"room", "page"}
@@ -189,6 +192,8 @@ async def detect(request):
                 number, *position, yaw = numbers([float(v) for v in request.query["expect"].split(",")], 5, "expect")
                 expected = int(number), position, yaw
             found, slots, unclear = await asyncio.to_thread(request.app[VISION].read_shelves, image, tool, expected)
+            if known := [book["name"] for book in found if "look" in book]:
+                request.app[ROOM].ai.flash("Spine reader", f"Knows {', '.join(known[:3])}{' and more' if len(known) > 3 else ''} by the spine, without a tag")
             return web.json_response({"detections": found, "slots": slots, "unclear": unclear})
         found = await asyncio.to_thread(request.app[VISION].detect, image, view)
     except ValueError as e:
@@ -219,23 +224,45 @@ async def wish(request):
             return error(422, "Nobody leads the robots any more, so this request ends here. See --ai.")
     except ValueError as e:
         return error(400, str(e))
+    ai = request.app[ROOM].ai
     try:
-        if talk:
-            answer = await lead(leader, text, books, *talk)
-        elif leader:
-            try:
+        answer = None
+        if not talk:
+            with contextlib.suppress(NotUnderstood):
                 actions = check(understand(text, books), books)
                 answer = {"actions": actions, "reply": describe(actions, books), "by": "rules"}
-            except NotUnderstood:
-                answer = await lead(leader, text, books)
-        else:
-            answer = await ask(request.app[CLAUDE], text, books)
+        if answer is None and leader:
+            with ai.using(leader.name, "Deciding what to do next" if talk else "Working out your request", isinstance(leader, Ollama)):
+                answer = await lead(leader, text, books, *talk or ())
+        elif answer is None:
+            with ai.using("Claude", "Working out your request") if request.app[CLAUDE] else contextlib.nullcontext():
+                answer = await ask(request.app[CLAUDE], text, books)
     except TooSlow as e:
         return web.json_response({"error": str(e), "slow": leader.name}, status=422)
     except NotUnderstood as e:
         return error(422, str(e))
     log.info("Asked for %s (by %s)", answer["actions"], answer["by"])
     return web.json_response(answer)
+
+
+async def question(request):
+    """Answers a question about the room from pictures, or tells where a robot has to look first, see question.py."""
+    try:
+        text, books, facts, pictures, may_look = read_question(await read_json(request))
+    except ValueError as e:
+        return error(400, str(e))
+    client = request.app[EYES]
+    try:
+        with request.app[ROOM].ai.using(client.name, f"Looking at {len(pictures)} pictures") if client else contextlib.nullcontext():
+            return web.json_response(await answer_question(client, text, books, facts, pictures, may_look, request.app[EVIDENCE]))
+    except NotUnderstood as e:
+        return error(422, str(e))
+
+
+async def evidence(request):
+    """A picture that an answer named."""
+    data = request.app[EVIDENCE].pictures.get(int(request.match_info["number"]))
+    return web.Response(body=data, content_type="image/jpeg") if data else error(404, "this picture is not kept any more")
 
 
 async def sort(request):
@@ -406,15 +433,17 @@ async def no_stale_files(request, handler):
     return response
 
 
-def create_app(state_file=None, run_room=None, ai="none", model=None):
+def create_app(state_file=None, run_room=None, ai="none", model=None, question_model=None):
     """The state of the room and the page is kept in `state_file`, or without one only as long as the server runs.
     With `run_room`, the browser (or None to look for one), host and port, the server also runs the room.
     `ai` is who helps with requests that the rules do not understand: "gemini", "openai", "ollama", "claude",
-    "none", or "auto" for the first of Gemini, OpenAI and Claude with credentials. `model` is for the first three."""
+    "none", or "auto" for the first of Gemini, OpenAI and Claude with credentials. `model` is for the first three. Questions about
+    the room go to Gemini if it has a key and `ai` allows it, to the `question_model`."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision(SpineReader() if MODEL.exists() else None)
     app[FOREMAN] = foreman(ai, model)
+    app[EYES] = foreman("gemini", question_model or QUESTION_MODEL) if ai in ("auto", "gemini") else None
     app[CLAUDE] = claude() if ai == "claude" or ai == "auto" and not app[FOREMAN] else None
     if ai != "none":
         log.info("Requests that the rules do not understand go to %s", app[FOREMAN].name if app[FOREMAN] else "Claude, if it has a sign-in" if app[CLAUDE] else "nobody")
@@ -423,6 +452,10 @@ def create_app(state_file=None, run_room=None, ai="none", model=None):
     app[STATE] = read_state(state_file)
     app[IDS] = itertools.count(1)
     room = app[ROOM] = Room()
+    app[EVIDENCE] = Evidence()
+    helper = app[FOREMAN] or app[CLAUDE]
+    room.ai.helper = helper and {"name": getattr(helper, "name", "Claude"), "isHere": isinstance(helper, Ollama)}
+    room.ai.eyes = app[EYES] and app[EYES].name
     app.on_shutdown.append(room.close)
     if run_room:
         async def running(_):
@@ -440,6 +473,8 @@ def create_app(state_file=None, run_room=None, ai="none", model=None):
         web.post("/api/plan", plan),
         web.post("/api/detect", detect),
         web.post("/api/ask", wish),
+        web.post("/api/question", question),
+        web.get(r"/api/question/pictures/{number:\d{1,9}}", evidence),
         web.post("/api/sort", sort),
         web.get("/api/state", state),
         web.post("/api/state", save_state),
@@ -460,10 +495,11 @@ def main():
     parser.add_argument("--ai", choices=("auto", "gemini", "openai", "ollama", "claude", "none"), default="auto",
                         help="who helps with requests that the rules do not understand. auto: Gemini with GEMINI_API_KEY, else OpenAI with OPENAI_API_KEY, else Claude")
     parser.add_argument("--model", help="the model of Gemini, OpenAI or Ollama")
+    parser.add_argument("--question-model", help="the model of Gemini that answers questions about the room")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
-    web.run_app(create_app(args.state, (args.browser, args.host, args.port), args.ai, args.model), host=args.host, port=args.port)
+    web.run_app(create_app(args.state, (args.browser, args.host, args.port), args.ai, args.model, args.question_model), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

@@ -160,6 +160,23 @@ ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.co
 
 `--ai none` turns all of them off. `--model` chooses another model of Gemini, OpenAI or Ollama.
 
+## Asking about the room
+
+**Ask about the room** answers questions such as "what is lying on the side table?", "is any book in the left rack in the wrong place?" or "which book has lost its tag?"
+(`server/question.py`). Gemini gets the pictures that the robots' cameras take at that moment, the list of books, and what the robots read from the tags. If that does not show the place in
+question, a robot goes there as soon as the work in hand is done, and takes pictures of it, at most at three places for one question. Under the answer are the pictures that show it, with a yellow box around what it is about.
+
+Which books stand where comes from the tags, as an AI easily mixes up 30 similar spines. What lies, leans, blocks or looks odd it sees in the pictures. It only answers and moves no books. It can be wrong, so look at the pictures.
+
+This needs `GEMINI_API_KEY`, see above. `--ai openai`, `ollama`, `claude` and `none` keep Gemini out, also here. It uses a model of its own, `gemini-robotics-er-2-preview`,
+since the free tier counts requests for each model. `--question-model` chooses another one. On the free tier Google may use the pictures and questions to improve its products.
+
+## When AI is at work
+
+A violet sign at the bottom of the 3D view says which AI is at work, what it does, and whether it is an online service or runs on this computer: Gemini, OpenAI, Claude or Ollama, and the
+spine reader when it knows a book without its tag. The server shows it around each real call (`server/activity.py`). The signs beside the headings say who would help, and the line under a reply says where it
+came from: "Understood without AI" if the rules were enough.
+
 ## Taking stock
 
 The robot fetches books by its own list of what is where. It starts with a correct one, but somebody may move books. Then the
@@ -284,6 +301,8 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Telling books by their spines | `server/spines.py`, trained by `tools/training` (PyTorch, only for that) |
 | Requests in plain words | `server/ask.py` (rules, and optionally Claude) |
 | Leading the robots through free-form requests | `server/foreman.py` (Gemini, OpenAI or Ollama) |
+| Questions about the room | `server/question.py` (Gemini), `static/js/question.js` |
+| Showing when AI is at work | `server/activity.py`, `static/js/ai.js` |
 | Order of moves for sorting, for one robot or more | `server/sort.py` |
 | Web server | `server/app.py` (aiohttp) |
 | Starting the browser that runs the room, and passing on what it and the pages say | `server/room.py` |
@@ -358,6 +377,10 @@ Only the browser that runs the room can save that. It has a `?key=` which the se
 
 The WebSocket `/live` shows the room: the top of `static/js/live.js` lists what comes from it. To have something done, send `{"do": ...}` with one of the `commands` in `static/js/host.js`,
 such as `{"do": "send", "book": 3, "to": "racks"}` or `{"do": "stop"}`.
+
+`POST /api/question` with `{"text", "books": [{"id", "title", "color", "where"}], "facts": ["..."], "pictures": [{"shows", "reads", "data"}], "may_look"}`, where `data` is a JPEG in base64, returns
+`{"answer", "evidence": [{"picture", "taken", "marks": [{"shows", "box"}]}], "by"}`, or `{"look": place}` if a robot has to go and look first. A `box` is left, top, right and bottom from 0 to 1.
+`GET /api/question/pictures/{picture}` returns a picture of the last answers.
 
 `POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot", "robot"}]}` that sort a rack, or all without `rack`.
 `books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack

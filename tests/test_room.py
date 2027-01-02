@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+from server import activity
 from server import room as room_module
 from server.app import ROOM, create_app
 
@@ -26,6 +27,7 @@ async def test_passes_on_what_the_room_and_the_pages_say(client):
     pages = [await client.ws_connect("/live") for _ in range(2)]
     for page in pages:
         assert await page.receive_json() == {"type": "host", "up": False, "trouble": ""}
+        assert await page.receive_json() == {"type": "ai", "helper": None, "eyes": None, "uses": []}
     await pages[0].send_json({"do": "stop"})  # nobody is there to do it
     host = await open_room(client)
     for page in pages:
@@ -77,7 +79,7 @@ async def test_drops_a_page_that_does_not_keep_up(client, monkeypatch):
 async def test_says_so_without_a_browser(client, monkeypatch):
     monkeypatch.setattr(room_module, "find_browser", lambda: None)
     page = await client.ws_connect("/live")
-    await page.receive_json()
+    await until(page, "ai")
     await client.app[ROOM].run(None, "127.0.0.1", 1)
     assert "--browser" in (await page.receive_json())["trouble"]
 
@@ -91,7 +93,7 @@ async def test_starts_a_browser_again_that_ends(client, monkeypatch, tmp_path):
         return begin([sys.executable, "-c", "pass" if len(started) < 3 else "import time; time.sleep(60)"], **options)
     monkeypatch.setattr(room_module.subprocess, "Popen", popen)
     page = await client.ws_connect("/live")
-    await page.receive_json()
+    await until(page, "ai")
     running = asyncio.create_task(client.app[ROOM].run("browser", "0.0.0.0", client.port))
     for _ in range(2):
         assert "has ended" in (await page.receive_json(timeout=10))["trouble"]
@@ -101,3 +103,19 @@ async def test_starts_a_browser_again_that_ends(client, monkeypatch, tmp_path):
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
+
+
+async def test_tells_the_pages_which_ai_is_at_work(client, monkeypatch):
+    monkeypatch.setattr(activity, "FLASH", 0.05)
+    page, ai = await client.ws_connect("/live"), client.app[ROOM].ai
+    assert (await until(page, "ai"))["uses"] == []
+    with ai.using("Gemini", "Looking"):
+        assert (await until(page, "ai"))["uses"] == [{"who": "Gemini", "what": "Looking", "isHere": False}]
+        late = await client.ws_connect("/live")
+        assert len((await until(late, "ai"))["uses"]) == 1
+        ai.flash("Spine reader", "one")
+        ai.flash("Spine reader", "two")
+        await until(page, "ai")
+        assert [use["what"] for use in (await until(page, "ai"))["uses"]] == ["Looking", "two"]
+        assert [use["what"] for use in (await until(page, "ai"))["uses"]] == ["Looking"]  # it goes away by itself
+    assert (await until(page, "ai"))["uses"] == []

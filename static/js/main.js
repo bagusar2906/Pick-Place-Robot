@@ -1,6 +1,7 @@
 // The page: shows the room that the server runs, see host.js, and passes on what somebody wants of it.
 import * as THREE from 'three';
 import { loadCell, makeHighlight, makeOutline, standRack } from './cell.js';
+import { showAi, showAnswer, showBy } from './ai.js';
 import { CAMERAS, connect, show as showFrame } from './live.js';
 import { PAINT, furnish } from './room.js';
 import { keepState, loadState } from './state.js';
@@ -32,6 +33,7 @@ const isSame = (a, b) => JSON.stringify([a.map, a.robots, a.racks]) === JSON.str
 const link = connect('', (message) => {
   if (message instanceof ArrayBuffer) return onPicture(message);
   if (message.type === 'frame') return onFrame(message);
+  if (message.type === 'ai') return showAi(message);
   if (message.type === 'room') {
     if (world && !isSame(world, message)) return location.reload();  // another room, with other racks or robots
     world = message;
@@ -45,6 +47,7 @@ const link = connect('', (message) => {
 }, () => {
   trouble = 'The server is not answering. Is it still running?';
   setStatus(trouble, true);
+  showAi({ uses: [] });
 });
 /** Asks the room for something, see `commands` in host.js. */
 const ask = (what, details) => link.send({ do: what, ...details });
@@ -256,6 +259,11 @@ async function main() {
     event.preventDefault();
     const text = $('wish').value.trim();
     if (text) ask('run', { kind: 'ask', args: { text }, name: `“${text}”` });
+  });
+  $('ask-room').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = $('question').value.trim();
+    if (text) ask('question', { text });
   });
   $('stop').addEventListener('click', () => ask('stop'));
   $('library').addEventListener('change', () => {
@@ -505,6 +513,8 @@ async function main() {
     if (!frame.info) return;
     status = frame.info.status;
     if ($('said').textContent !== frame.info.told) $('said').textContent = frame.info.told;
+    showBy($('said-by'), frame.info.told && frame.info.toldBy);
+    showAnswer(frame.info.question);
     showChoices(frame.info.choices);
     if (frame.info.selected !== chosen) select(team.workers[chosen = frame.info.selected]);
   };

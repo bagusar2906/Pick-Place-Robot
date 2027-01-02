@@ -5,6 +5,7 @@
 //                 binary: the number of a robot, that of a camera in CAMERAS, and a JPEG picture
 // page -> room    {"do", ...}, see host.js
 // server          {"type": "host", "up", "trouble"}   whether there is a room
+//                 {"type": "ai", "helper", "eyes", "uses"}   which AI there is, and what it does right now
 import * as THREE from 'three';
 
 export const CAMERAS = ['wrist', 'base'];
@@ -46,7 +47,8 @@ export class Reporter {
     this.frames = 0;
   }
 
-  take(status, told) {
+  /** `words` are those for the page to show as they are. */
+  take(status, words) {
     const { sim, team } = this, frame = { type: 'frame' };
     frame.robots = team.workers.map(({ machine: { robot, belief } }) => ({ pose: round(robot.pose), belief: round(belief), angles: round(robot.angles), grip: robot.grip }));
     const books = [];
@@ -63,7 +65,7 @@ export class Reporter {
     const { people } = team.library, those = JSON.stringify(people);
     if (those !== this.people) [frame.people, this.people] = [people, those];
     if (this.frames++ % INFO_EVERY === 0) {
-      const info = infoOf(team, status, told), known = JSON.stringify(info);
+      const info = infoOf(team, status, words), known = JSON.stringify(info);
       if (known !== this.info) [frame.info, this.info] = [info, known];
     }
     return frame;
@@ -71,9 +73,9 @@ export class Reporter {
 }
 
 /** What the robots know and do, as far as the page shows it. */
-function infoOf(team, status, told) {
+function infoOf(team, status, words) {
   return {
-    status, told, busy: team.busy, stopped: team.job.stopped, said: team.said, selected: team.selected.index,
+    status, ...words, busy: team.busy, stopped: team.job.stopped, said: team.said, selected: team.selected.index,
     choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
     library: team.library.info,
     peeled: team.sim.books.filter((book) => book.isPeeled).map(({ id }) => id),

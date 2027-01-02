@@ -1,6 +1,7 @@
 // Runs the room, in a browser without a window that the server starts, see server/room.py. The pages that people open only show it, see main.js.
 import { loadCell } from './cell.js';
 import { CAMERAS, Reporter, connect } from './live.js';
+import { Questions } from './question.js';
 import { PAINT, furnish } from './room.js';
 import { fits, keepState, loadState, restoreRoom, saveRoom } from './state.js';
 import { createViewer } from './viewer.js';
@@ -18,9 +19,10 @@ async function main() {
   const { room } = await loadState();
   const count = Math.min(Math.max(Number(query.get('robots')) || room?.robots?.length || PAINT.length, 1), PAINT.length);
   const cell = await loadCell(room);
-  let status = ['Ready.', false], told = '';
+  let status = ['Ready.', false], told = '', toldBy = '';
   const setStatus = (text, bad = false) => { status = [text, Boolean(bad)]; };
-  const { sim, team } = await furnish(viewer, cell, count, () => new OffscreenCanvas(1, 1), { say: setStatus, tell: (text) => { told = text; } });
+  const { sim, team } = await furnish(viewer, cell, count, () => new OffscreenCanvas(1, 1), { say: setStatus, tell: (text, by = '') => { [told, toldBy] = [text, by]; } });
+  const questions = new Questions(sim, team);
   const reporter = new Reporter(sim, team);
   const nameOf = (worker) => team.titleOf(worker).replace('The', 'the');
   const thingWith = (id) => sim.floor.things.find((thing) => thing.id === id);
@@ -64,6 +66,7 @@ async function main() {
     select: ({ robot }) => team.select(team.workers[robot]),
     choose: ({ rack, table, isPiling }) => Object.assign(team, { rack, table, isPiling }),
     run: ({ kind, args, name }) => team.run(kind, args, name),
+    question: ({ text }) => questions.ask(text),
     send: ({ book, to, rack }) => team.send(book, to, rack),
     cancel({ book }) {
       team.library.drop(book);
@@ -150,7 +153,7 @@ async function main() {
     team.workers.forEach(({ cameras }, robot) => {
       for (const name of CAMERAS) if (isWatched(robot, name)) cameras[name].update(seconds);
     });
-    link.send(reporter.take(status, told));
+    link.send(reporter.take(status, { told, toldBy, question: questions.info }));
   }, false);
 }
 

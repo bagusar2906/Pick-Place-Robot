@@ -77,6 +77,7 @@ export class Worker {
     this.steady = null;    // where it has parked and not driven since. Then the arm need not fold in between
     this.isFresh = false;  // whether it has seen all of the table there as it is now
     this.over = null;      // the table it is looking at
+    this.album = null;     // where it puts copies of what its gripper's camera sees, if somebody wants them
     this.expected = null;  // the book that should be in front of the gripper: its number, where it is, and how it is turned
     this.landmark = null;  // the table or rack by which it last found its place
     this.place = null;     // the parking place it takes up
@@ -126,6 +127,7 @@ export class Worker {
 
   async look(camera) {
     const seen = await camera.look();
+    if (this.album && camera === this.cameras.wrist) this.album.push({ picture: camera.copy(), reads: seen });
     if (camera.error) throw new Error(camera.error);
     return seen;
   }

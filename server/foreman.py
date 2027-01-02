@@ -80,10 +80,10 @@ class Gemini:
     def __init__(self, key, model=None, address=ADDRESS):
         self.key, self.model, self.address = key, model or MODEL, address
 
-    async def answer(self, steps):
+    async def answer(self, steps, system=SYSTEM, tools=TOOLS, thinking=THINKING):
         """The steps with which Gemini goes on after these. Raises NotUnderstood."""
-        body = {"model": self.model, "store": False, "system_instruction": SYSTEM, "input": steps, "tools": TOOLS,
-                "generation_config": {"thinking_level": THINKING}}
+        body = {"model": self.model, "store": False, "system_instruction": system, "input": steps, "tools": tools,
+                "generation_config": {"thinking_level": thinking}}
         for wait in (*RETRY, None):
             status, text = await _post(self, body, {"x-goog-api-key": self.key}, TIMEOUT)
             if status == 200:
@@ -99,7 +99,8 @@ class Gemini:
                 break
             await asyncio.sleep(wait)
         if status == 429:
-            raise NotUnderstood("The limit for requests to Gemini is reached. Please try again later.")
+            a_day = "perday" in text.lower().replace(" ", "")
+            raise NotUnderstood(f"The limit for requests to Gemini is reached{' for today' if a_day else ''}. Please try again {'tomorrow' if a_day else 'later'}.")
         if status in (401, 403) or "API key" in text:
             raise NotUnderstood("Gemini did not accept the API key.")
         raise NotUnderstood("Gemini is busy. Please try again in a minute." if status >= 500 else f"Gemini could not help (error {status}).")

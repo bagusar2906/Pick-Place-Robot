@@ -28,6 +28,7 @@
         <canvas id="base-camera" role="img" aria-label="Picture from the base with the tags of the racks and the tables outlined"></canvas>
       </figure>
     </div>
+    <div id="ai" role="status" hidden></div>
     <div id="shelf-tip" role="tooltip" hidden><strong></strong><span></span></div>
     <button id="toggle-panel" aria-expanded="true" aria-controls="panel">Hide panel</button>
     <button id="stop-here" class="primary" hidden>Stop</button>
@@ -43,13 +44,29 @@
       <div id="robots" role="radiogroup" aria-label="Robot to show and to send"></div>
 
       <details open data-fold="ask">
-        <summary><h2>Ask the robot</h2></summary>
+        <summary><h2>Ask the robot <span class="ai-badge" data-helper></span></h2></summary>
         <form id="ask" class="ask">
           <input id="wish" type="text" maxlength="500" autocomplete="off" placeholder="Bring me the chess book" aria-label="What should the robot do?">
           <button id="send">Ask</button>
         </form>
         <p id="said" role="status"></p>
+        <p id="said-by" class="ai-by" hidden></p>
         <p class="hint">Also “put the physics books in the left rack”, “bring me two red books”, “sort the left rack by colour” or “clear the side table”.</p>
+      </details>
+
+      <details open data-fold="question">
+        <summary><h2>Ask about the room <span class="ai-badge" data-helper="sees"></span></h2></summary>
+        <form id="ask-room" class="ask">
+          <input id="question" type="text" maxlength="500" autocomplete="off" placeholder="What is on the side table?" aria-label="What do you want to know about the room?">
+          <button id="send-question">Ask</button>
+        </form>
+        <div id="answer" aria-live="polite" hidden>
+          <p class="asked"></p>
+          <p class="text"></p>
+          <div class="evidence"></div>
+          <p class="ai-by"></p>
+        </div>
+        <p class="hint" id="question-hint">The answer comes from what the robots' cameras see now. If none of them sees the place, a robot goes there to look.</p>
       </details>
 
       <details open data-fold="library">

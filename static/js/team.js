@@ -17,6 +17,7 @@ const JOBS = {
     return `${team.titleOf(team.workers[robot])} is at the ${place}${team.cell.isTable(place) ? '' : ' rack'}.`;
   },
   clear: (team) => team.putAway(),
+  glance: (team, { place, album }) => team.glance(place, album),
 };
 const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
 
@@ -180,10 +181,17 @@ export class Team {
     this.queue.splice(at, 0, errand);
   }
 
+  /** Like `add`, but before all that waits. */
+  addFirst(job) {
+    if (!this.busy) return this.add(job);
+    this.queue.unshift(job);
+    return undefined;
+  }
+
   /** The jobs to go on with after a reload: what the robots are doing and what waits. */
   get pending() {
     const open = !this.busy || this.job.stopped ? [] : this.doing ? [this.doing] : this.workers.map(({ errand }) => errand).filter((errand) => errand && !errand.cancelled);
-    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear').map(({ name, kind, args, book, to, rack, forLibrary }) => ({ name, kind, args, book, to, rack, forLibrary }));
+    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear' && kind !== 'glance').map(({ name, kind, args, book, to, rack, forLibrary }) => ({ name, kind, args, book, to, rack, forLibrary }));
   }
 
   /** Goes on with the `jobs` that were `pending`. First the robots put away what they hold. */
@@ -583,6 +591,21 @@ export class Team {
       + (this.unclear.size ? ` Not clear what is in ${this.unclear.size === 1 ? 'one place' : `${this.unclear.size} places`}, so nothing goes there.` : '');
   }
 
+  /** Has one robot look at all of a table or rack, and puts the pictures in the `album`, for somebody with a question. */
+  async glance(place, album) {
+    const worker = this.workers.find((one) => one.place === place) ?? this.workers.find((one) => !one.isTaken(place)) ?? this.selected;
+    worker.isFresh = false;
+    await this.together(async () => {
+      worker.album = album;
+      try {
+        await worker.checkRack(place);
+      } finally {
+        worker.album = null;
+      }
+    }, [worker]);
+    return this.job.stopped ? null : `Done. Looked at the ${place}${this.cell.isTable(place) ? '' : ' rack'}.`;
+  }
+
   /** Sorts the books in `rack`, or in all racks if it is ''. Resolves to what was done, in words, or to null if stopped. */
   async sortBooks(rack, by) {
     // A book where the list has an empty place would be run into.
@@ -636,7 +659,7 @@ export class Team {
   async fulfil(args) {
     const { job } = this;
     const consult = async (more) => {
-      for (const worker of this.workers) worker.say('Thinking…');
+      for (const worker of this.workers) worker.say('Waiting for what to do…');
       const books = this.sim.books.filter(({ isOut }) => !isOut).map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) }));
       const send = () => this.unlessStopped(post('/api/ask', { text: args.text, books, ...more }));
       const answer = await send().catch((e) => {
@@ -647,12 +670,12 @@ export class Team {
       if (answer) Object.assign(args, { done: 0, results: [] }, answer);
     };
     args.moved ??= 0;
-    this.tell(args.reply ?? '');
+    this.tell(args.reply ?? '', args.by);
     if (!args.actions) await consult({});
     let said = '';
     while (!job.stopped) {
       const { actions, talk } = args;
-      this.tell(args.reply);
+      this.tell(args.reply, args.by);
       for (const action of actions.slice(args.done)) {
         let result, failed = false;
         try {

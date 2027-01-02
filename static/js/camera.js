@@ -75,6 +75,17 @@ class TagCamera {
     return this.picture.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
   }
 
+  /** Takes a new picture without looking for anything in it. Resolves to the JPEG. */
+  async photograph() {
+    while (this.pending) await this.pending;
+    const picture = this.takePicture();
+    this.pending = picture.catch(() => {}).finally(() => { this.pending = null; });
+    return picture;
+  }
+
+  /** The last picture again, as a JPEG. */
+  copy() { return this.picture.convertToBlob({ type: 'image/jpeg', quality: 0.85 }); }
+
   /** Takes a new picture and resolves to what the server found in it. */
   async look() {
     while (this.pending) await this.pending;
