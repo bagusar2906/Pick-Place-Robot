@@ -235,11 +235,16 @@ export class Team {
     return end < 0 ? this.queue : this.queue.slice(0, end);
   }
 
-  /** Takes an errand for `worker` off the queue, if there is one for it: the first, but rather not one where the other robot works, or whose book may be under others that leave before. `ready` robots have none. */
+  /**
+   * Takes an errand for `worker` off the queue, if there is one for it: the first, but rather not one whose book may be under others that leave before.
+   * One where the other robot is busy has to wait, so that this robot stays free for what is asked for next. `ready` robots have none.
+   */
   takeErrand(worker, ready) {
     const fits = this.openErrands().filter(({ book }) => {
       const carrier = this.carrierOf(book), best = this.nearest(book);
-      return carrier ? carrier === worker : best === worker || !ready.has(best);
+      if (carrier) return carrier === worker;
+      if (worker.isTaken(this.rackOf(book)) && worker.others.some(({ errand }) => errand)) return false;
+      return best === worker || !ready.has(best);
     });
     const isFree = ({ book }) => !worker.isTaken(this.rackOf(book));
     const isInSight = ({ book }) => this.isStored(book) || Boolean(this.tabled.get(book)?.seen?.on_table);
