@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
-import { loadCell, makeBase, makeBook, makeLandmarks, makeOutline, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
+import { loadCell, makeBase, makeBook, makeHighlight, makeLandmarks, makeOutline, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
 import { createSimulation } from './simulation.js';
 import { Team } from './team.js';
 import { createViewer } from './viewer.js';
@@ -110,6 +110,39 @@ async function main() {
     while (object && !object.userData.thing) object = object.parent;
     return object?.userData.thing;
   }
+  // The bookshelf under the mouse gets a frame and a label. They are numbered in the order of the map.
+  const shelves = cell.realSides.map((side, i) => {
+    const { model, body } = makeHighlight(cell);
+    standRack(model, side).traverse((part) => part.layers.set(DRAWN));  // the robots' cameras do not see it
+    model.updateMatrixWorld(true);
+    model.visible = false;
+    viewer.scene.add(model);
+    return { model, body, name: side.name, number: i + 1 };
+  });
+  const shelfRay = new THREE.Raycaster();
+  shelfRay.layers.set(DRAWN);
+  function pointAtShelf(event) {
+    let shelf = null;
+    if (event) {
+      shelfRay.ray.copy(raycaster.ray);
+      const hit = shelfRay.intersectObjects(shelves.map(({ body }) => body), false)[0];
+      const before = hit && raycaster.intersectObjects([...bases, sim.floor.group])[0];
+      if (hit && !(before?.distance < hit.distance)) shelf = shelves.find(({ body }) => body === hit.object);
+    }
+    for (const { model } of shelves) model.visible = model === shelf?.model;
+    const tip = $('shelf-tip');
+    tip.hidden = !shelf;
+    if (!shelf) return;
+    const places = cell.slots.map(({ rack }, slot) => ({ rack, slot })).filter(({ rack }) => rack === shelf.name);
+    tip.querySelector('strong').textContent = `Bookshelf ${shelf.number}`;
+    tip.querySelector('span').textContent = `${shelf.name} rack, ${places.filter(({ slot }) => team.shelved.has(slot)).length} of ${places.length} places filled`;
+    const view = $('view').getBoundingClientRect(), x = event.clientX - view.left, y = event.clientY - view.top;
+    tip.style.left = `${Math.max(4, Math.min(x + 14, view.width - tip.offsetWidth - 4))}px`;
+    tip.style.top = `${y + 18 + tip.offsetHeight > view.height ? y - tip.offsetHeight - 10 : y + 18}px`;
+  }
+  viewer.canvas.addEventListener('pointerleave', () => pointAtShelf(null));
+  viewer.controls.addEventListener('change', () => pointAtShelf(null));  // another one may be under the mouse now
+
   let drag = null;
   function aim(event) {
     const box = viewer.canvas.getBoundingClientRect();
@@ -139,6 +172,7 @@ async function main() {
   }, true);
   viewer.canvas.addEventListener('pointermove', (event) => {
     aim(event);
+    pointAtShelf(event.buttons === 0 && !drag ? event : null);
     if (!drag) {
       viewer.canvas.style.cursor = event.buttons === 0 && (pointedThing() || pointedBook()) ? 'grab' : '';
       return;
@@ -170,14 +204,14 @@ async function main() {
       team.byHand(() => {
         if (machine.jog(i, angle)) setStatus('Moving the arm by hand.');
         else setStatus('That would push the arm into something.', true);
-      });
+      }, team.selected);
     });
     $('joints').append(row);
     return { slider, output };
   });
   $('gripper').addEventListener('click', () => {
     const { machine } = team.selected, closed = machine.gripperClosed, letsGo = machine.held && machine.sucking;
-    team.byHand(() => (letsGo ? machine.setSuction(false) : machine.setGripper(!closed)));
+    team.byHand(() => (letsGo ? machine.setSuction(false) : machine.setGripper(!closed)), team.selected);
   });
   $('reset').addEventListener('click', () => team.byHand(() => {
     team.reset();
@@ -260,8 +294,9 @@ async function main() {
     row.querySelector('strong').textContent = `${book.name} ${book.title}`;
     const button = row.querySelector('button');
     button.addEventListener('click', () => {
+      if (team.errandOf(book.id)) return team.cancel(book.id);
       const to = team.slotWith(book.id) === undefined ? 'racks' : team.table || 'table', { rack } = team;
-      team.run(() => team.moveOne(book.id, to, rack), `${book.name} to the ${to}`);
+      team.send(book.id, to, rack);
     });
     $('seen').append(row);
     return { book, row, button, detail: row.querySelector('small') };
@@ -385,11 +420,12 @@ async function main() {
       const slot = where.get(book.id);
       row.style.order = slot === undefined ? 0 : 1;  // those on the table first
       const found = onTables.find((d) => d.id === book.id);
-      button.disabled = !busy && !team.isStored(book.id) && !found?.on_table;
-      const action = slot === undefined ? 'To rack' : 'To table';
+      const task = team.errandOf(book.id);
+      button.disabled = task === 'ending' || !busy && !team.isStored(book.id) && !found?.on_table;
+      const action = task ? 'Cancel' : slot === undefined ? 'To rack' : 'To table';
       if (button.textContent !== action) {
         button.textContent = action;
-        button.setAttribute('aria-label', `${book.name} ${action.toLowerCase()}`);
+        button.setAttribute('aria-label', task ? `Cancel moving ${book.name}` : `${book.name} ${action.toLowerCase()}`);
       }
       let text = selected.tableCameras.find(({ error }) => error)?.error ?? 'not seen, maybe under another book';
       if (sim.isHeld(book)) text = 'in a gripper';

@@ -24,7 +24,7 @@ export class Team {
     this.job = { stopped: false };
     this.busy = false;
     this.changes = [];          // what somebody wants to do by hand once the robots have stopped
-    this.queue = [];            // jobs to do after this one: { name, work }
+    this.queue = [];            // jobs to do after this one: { name, work }, or errands with one book: { name, book, to, rack }
     this.rack = '';             // where books go, '' for any rack
     this.table = '';            // where they are brought, '' for any table
     this.isPiling = true;       // whether books are left on the tables in piles
@@ -74,43 +74,64 @@ export class Team {
     for (const { machine } of this.workers) machine.stop();
   }
 
+  /** What becomes of the errand with book `id`: "waiting", "running", "ending", or null if there is none. */
+  errandOf(id) {
+    const errand = this.workers.find((worker) => worker.errand?.book === id)?.errand;
+    if (errand) return errand.cancelled || this.job.stopped ? 'ending' : 'running';
+    return this.queue.some(({ book }) => book === id) ? 'waiting' : null;
+  }
+
+  /** Ends the errand with book `id`, or takes it off the list. All else goes on. */
+  cancel(id) {
+    this.queue = this.queue.filter(({ book }) => book !== id);
+    const worker = this.workers.find(({ errand }) => errand?.book === id);
+    if (!worker) return;
+    worker.errand.cancelled = true;
+    worker.machine.stop();
+  }
+
   /** Chooses the robot that does what one is enough for. The page replaces this to show it too. */
   select(worker) { this.selected = worker; }
 
   // --- jobs -------------------------------------------------------------------------
 
-  /** Lets somebody `change` something by hand that the robots must not be working with. If they are, that stops them first. */
-  byHand(change) {
-    if (!this.busy) return change();
+  /**
+   * Lets somebody `change` something by hand that the robots must not be working with. If they are, that stops them first.
+   * Not if it is about a `worker` that only waits for somebody to take the book out of its gripper.
+   */
+  byHand(change, worker) {
+    if (!this.busy || worker?.isHolding) return change();
     this.changes.push(change);
     if (!this.job.stopped) this.stop();
   }
 
   /** Does `work`, which resolves to what to say at the end. If the robots are busy, it waits for its turn under `name`. */
-  async run(work, name = 'a job') {
-    if (this.busy) {
-      this.queue.push({ name, work });
-      return;
-    }
+  run(work, name = 'a job') { return this.add({ name, work }); }
+
+  /** Has a robot take one book `to` the "racks", the name of a table, or "table" for any of them. Each robot does one such errand at a time. */
+  send(id, to, rack = this.rack) { return this.add({ name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack }); }
+
+  async add(job) {
+    this.queue.push(job);
+    if (this.busy) return;
     this.said = '';
-    return this.start(work);
+    while (this.queue.length) {
+      // Errands stay in the queue until a robot takes them.
+      const went = await this.carryOut(this.queue[0].work ? this.queue.shift().work : null);
+      for (const change of this.changes.splice(0)) change();
+      if (went || !this.queue.length) continue;
+      const dropped = this.queue.map(({ name }) => name).join(', ');
+      this.queue = [];
+      this.say(`${this.said} Not started because of that: ${dropped}.`, true);
+    }
   }
 
-  async start(work) {
-    const went = await this.carryOut(work);
-    for (const change of this.changes.splice(0)) change();
-    const next = this.queue.shift();
-    if (!next) return;
-    if (went) return this.start(next.work);
-    const dropped = [next, ...this.queue].map((job) => job.name).join(', ');
-    this.queue = [];
-    this.say(`${this.said} Not started because of that: ${dropped}.`, true);
-  }
-
-  /** Does `work` now. Resolves to whether others can follow: it went well, or those were asked for after Stop. */
+  /** Does `work` now, or the errands if it is null. Resolves to whether others can follow: it went well, or those were asked for after Stop. */
   async carryOut(work) {
-    const holder = this.workers.find(({ machine }) => machine.held);
-    if (holder) {
+    const holders = this.workers.filter(({ machine }) => machine.held);
+    // One robot can do errands while the other one has its hand full.
+    if (holders.length && (work || holders.length === this.workers.length)) {
+      const [holder] = holders;
       this.select(holder);  // the button for its gripper works for the chosen one
       const name = this.workers.length > 1 ? `The gripper of robot ${holder.number}` : 'The gripper';
       this.say(`${name} is already holding a book. Make it let go first.`, true);
@@ -125,13 +146,10 @@ export class Team {
     for (const worker of this.workers) {
       worker.clearStages();
       worker.say('Looking…');
-      worker.machine.setGripper(false);
-      worker.machine.setSuction(false);
-      worker.steady = null;
-      worker.settle();
+      worker.startAfresh();
     }
     try {
-      const result = await work();
+      const result = await (work ? work() : this.doErrands());
       const seconds = Math.round(this.sim.time - began);
       const took = this.moved ? ` It took ${seconds < 60 ? '' : `${Math.floor(seconds / 60)} min `}${seconds % 60} s.` : '';
       this.say(job.stopped ? 'Stopped.' : result + took);
@@ -159,7 +177,7 @@ export class Team {
       if (open.has(worker)) {
         try {
           // After a stop both may stand where the other one has to go.
-          if (worker.index && worker.isAstray) await worker.stepAside();
+          if (worker.index && worker.isAstray && !worker.machine.held) await worker.stepAside();
           if (!this.job.stopped) await work(worker);
         } catch (e) {
           errors.push(e);
@@ -186,16 +204,105 @@ export class Team {
   /** The robot to do something with one book: the one that has it or is where it is, else the selected one. */
   nearest(id) { return this.carrierOf(id) ?? this.workers.find(({ place }) => place === this.rackOf(id)) ?? this.selected; }
 
-  /** Takes one book `to` the "racks", the name of a table, or "table" for any of them. */
-  async moveOne(id, to, rack = this.rack) {
-    // It may have got there since somebody asked for this.
-    if (to === 'racks' && this.slotWith(id) !== undefined) return `${this.nameOf(id)} is in the racks already.`;
-    let where;
+  /** The errands that can be done now: those before the next job that takes all robots. */
+  openErrands() {
+    const end = this.queue.findIndex(({ work }) => work);
+    return end < 0 ? this.queue : this.queue.slice(0, end);
+  }
+
+  /** Takes an errand for `worker` off the queue, if there is one for it: the first, but rather not one where the other robot works. `ready` robots have none. */
+  takeErrand(worker, ready) {
+    const fits = this.openErrands().filter(({ book }) => {
+      const carrier = this.carrierOf(book), best = this.nearest(book);
+      return carrier ? carrier === worker : best === worker || !ready.has(best);
+    });
+    const errand = fits.find(({ book }) => !worker.isTaken(this.rackOf(book))) ?? fits[0];
+    if (errand) this.queue = this.queue.filter((other) => other !== errand);
+    return errand;
+  }
+
+  /** Has the robots do the errands in the queue, each one at a time, also those that are added meanwhile. Resolves to what was done, in words. */
+  async doErrands() {
+    const ready = new Set(), present = new Set(), failed = [];
+    let last = '', moved = 0, ended = 0, over = false;
+    const isOver = () => {
+      over ||= !this.workers.some(({ errand }) => errand)
+        && !this.openErrands().some(({ book }) => !this.carrierOf(book) || present.has(this.carrierOf(book)));
+      return over;
+    };
     await this.together(async (worker) => {
-      where = await worker.move(id, to, { rack });
-    }, [this.nearest(id)]);
-    this.moved = 1;
-    return `Done. ${this.nameOf(id)} is now ${this.cell.isTable(where) ? 'on' : 'in'} the ${where}.`;
+      present.add(worker);
+      try {
+        while (!over && !this.job.stopped) {
+          if (worker.machine.held) {
+            // It was cancelled, or failed, with a book in the gripper.
+            if (isOver()) return;
+            worker.isHolding = true;
+            worker.say(`Holding ${worker.machine.held.book.name}. Make it let go.`);
+            await new Promise((resolve) => { setTimeout(resolve, 200); });
+            continue;
+          }
+          if (worker.isHolding) {
+            worker.isHolding = false;
+            worker.startAfresh();
+            await worker.pause(1);  // until the book has come to rest
+          }
+          ready.add(worker);
+          await null;  // so that the other one is ready too, and the nearest gets it
+          const errand = over ? null : this.takeErrand(worker, ready);
+          if (!errand) {
+            if (isOver()) return;
+            try {
+              if (await worker.fold()) await worker.standBy();
+            } catch (e) {
+              console.warn(`Robot ${worker.number} cannot make room:`, e.message);
+              await worker.pause(2);
+            }
+            continue;
+          }
+          ready.delete(worker);
+          let where = null, error = null;
+          last = '';
+          worker.errand = errand;
+          worker.heading = this.carrierOf(errand.book) ? null : this.rackOf(errand.book);
+          try {
+            // It may have got there since somebody asked for this.
+            if (errand.to === 'racks' && this.slotWith(errand.book) !== undefined) last = `${this.nameOf(errand.book)} is in the racks already.`;
+            else where = await worker.move(errand.book, errand.to, { rack: errand.rack });
+          } catch (e) {
+            error = e;
+          } finally {
+            worker.errand = null;
+            worker.heading = null;
+          }
+          if (this.job.stopped) return;
+          if (where !== null) {
+            moved += 1;
+            last = `Done. ${this.nameOf(errand.book)} is now ${this.cell.isTable(where) ? 'on' : 'in'} the ${where}.`;
+          } else if (errand.cancelled) {
+            ended += 1;
+            last = `Cancelled: ${errand.name}.`;
+            if (!worker.machine.held) worker.startAfresh();
+            if (!worker.machine.held && this.workers.length > 1 && worker.isAstray) {
+              await worker.stepAside().catch((e) => console.warn(`Robot ${worker.number} cannot make room:`, e.message));
+            }
+          } else if (error) {
+            failed.push(last = error.message);
+          }
+          this.say(last, Boolean(error) && !errand.cancelled);
+        }
+      } finally {
+        present.delete(worker);
+        ready.delete(worker);
+        worker.isHolding = false;
+      }
+    });
+    if (this.job.stopped) return null;
+    this.moved = moved;
+    const held = this.workers.filter(({ machine }) => machine.held).map(({ machine }) => ` ${machine.held.book.name} is still in a gripper. Make it let go.`).join('');
+    if (failed.length) throw new Error((moved ? `Moved ${moved}. ` : '') + failed.join(' ') + held);
+    if (moved + ended < 2) return last + held;
+    return `Done. Moved ${count(moved)}.${ended ? ` Cancelled ${ended}.` : ''}${held}`;
   }
 
   /** Sends a robot to a parking place. */

@@ -144,6 +144,29 @@ export function makeRack({ rackBoxes }) {
   return model;
 }
 
+/** A frame around a whole bookcase and its books. `body` is the space inside, for finding out whether the mouse points there. */
+export function makeHighlight({ rack: { width, depth, shelves }, book }) {
+  const size = [depth + 0.04, width + 0.04, shelves.at(-1) + book.height + 0.02], middle = [depth / 2, 0, size[2] / 2], bar = 0.022;
+  const model = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(...size), new THREE.MeshBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.16, depthWrite: false }));
+  body.position.set(...middle);
+  model.add(body);
+  const paint = new THREE.MeshBasicMaterial({ color: 0xffd23f });
+  for (const along of [0, 1, 2]) {
+    const [u, v] = [0, 1, 2].filter((axis) => axis !== along);
+    for (const a of [-1, 1]) for (const b of [-1, 1]) {
+      const lengths = [bar, bar, bar], centre = [...middle];
+      lengths[along] += size[along];
+      centre[u] += a * size[u] / 2;
+      centre[v] += b * size[v] / 2;
+      const edge = new THREE.Mesh(new THREE.BoxGeometry(...lengths), paint);
+      edge.position.set(...centre);
+      model.add(edge);
+    }
+  }
+  return { model, body };
+}
+
 export function makeTable({ x: [x0, x1], y: [y0, y1], top, thickness }) {
   const wood = new THREE.MeshStandardMaterial({ color: 0xc8a477, roughness: 0.55 });
   const steel = new THREE.MeshStandardMaterial({ color: 0x3a3f47, roughness: 0.5, metalness: 0.3 });

@@ -14,6 +14,9 @@
 body { margin: 0; height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 320px; color: var(--ink); background: var(--panel); }
 #view { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--floor); }
 #view canvas { position: absolute; inset: 0; display: block; touch-action: none; }
+#shelf-tip { position: absolute; z-index: 2; padding: 5px 9px; border-radius: 6px; background: #0f1420; color: #fff; font-size: 12px; white-space: nowrap; pointer-events: none; }
+#shelf-tip[hidden] { display: none; }
+#shelf-tip strong { display: block; font-size: 14px; }
 #toggle-cameras { position: absolute; z-index: 1; left: 12px; top: 12px; padding: 4px 10px; font-size: 12px; }
 #cameras { position: absolute; z-index: 1; left: 12px; right: 12px; top: 48px; display: flex; align-items: flex-start; gap: 8px; pointer-events: none; }
 #cameras figure { flex: 0 1 170px; min-width: 0; margin: 0; border-radius: 6px; overflow: hidden; background: #0f1420; }

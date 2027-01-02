@@ -44,8 +44,11 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
 - Books go to the emptiest rack unless you choose one.
 - Books are brought to any table unless you choose one. They are left there in piles, or standing if you choose so.
 - Everything on the page works while the robots do. A job waits for those before it, and the page lists what comes next. **Stop** drops them all, and so does a job that fails.
+  The button beside a book turns into **Cancel** until that book's move is done. It ends or drops only that move, and the other robot goes on.
+  A robot that had the book in its gripper by then holds it until you press **Open gripper** or **Let go** with that robot chosen. Then it takes the next one.
   Moving the arm by hand, the gripper's button and **Reset scene** stop the robots first. A push comes when the robot drives with its arm folded.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
+- Point at a bookshelf to see its number, its name and how full it is. They are numbered in the order of `rack.sides` in `static/assets/cell.json`.
 - Drag a book to move it on a table, to the other one, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
 
@@ -58,8 +61,9 @@ into it). Keep 0.6 m free around its parking place and the way there. Between th
 ## Two robots
 
 They share the work of **Fill the racks**, **Bring 5 books**, **Take stock** and **Sort**, and what you ask for. Each takes books nobody else has taken,
-up to its share, from a rack where the other one is not. They share one list of books. What only takes one robot, such as moving one book,
-does the one that has the book or stands at its rack, else the chosen one.
+up to its share, from a rack where the other one is not. They share one list of books. Moves of single books, asked for with the buttons beside them, wait in a queue from which
+each robot takes its next one: first those where the other robot is not. The robot that has the book or stands at its rack goes before the other, then the chosen one.
+They can be added while the robots are at it. A job for both, such as **Sort**, waits until those before it are done, and those after it wait for the job.
 
 They tell each other where they are and where they want to go (`static/js/team.js`):
 

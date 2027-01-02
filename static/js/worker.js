@@ -72,11 +72,24 @@ export class Worker {
     this.place = null;     // the parking place it takes up
     this.wants = null;     // the one it is waiting for
     this.heading = null;   // the one where the book is that it is about to take
+    this.errand = null;    // the one it does, see team.js
+    this.isHolding = false;  // whether it only waits for somebody to take the book out of its gripper
     this.queued = false;   // whether it waits for the other one to have driven
     this.clearStages();
   }
 
-  get stopped() { return this.team.job.stopped; }
+  get stopped() { return this.team.job.stopped || Boolean(this.errand?.cancelled); }
+
+  /** Makes it ready for something new, wherever it was stopped. */
+  startAfresh() {
+    if (!this.machine.held) {
+      this.machine.setGripper(false);
+      this.machine.setSuction(false);
+    }
+    this.plans.clear();
+    this.steady = null;
+    this.settle();
+  }
 
   get others() { return this.team.workers.filter((other) => other !== this); }
 
@@ -542,7 +555,10 @@ export class Worker {
         throw new Error(`The gripper's camera sees ${other}. Take stock to correct the list.`);
       }
     }
-    if (!await this.play(stages, grip, grip + 1)) return null;
+    if (!await this.play(stages, grip, grip + 1)) {
+      if (machine.held) forget();
+      return null;
+    }
     if (!machine.held) {
       await this.goHome(seen);
       throw new Error(`The gripper could not get hold of ${name}.`);
@@ -569,10 +585,16 @@ export class Worker {
       next = 0;
     }
     const backedOff = stages.findIndex((stage) => stage.name === 'retreat') + 1;
-    if (!await this.play(stages, next, backedOff)) return null;
+    const enlist = () => {
+      if (target.i !== undefined) team.shelved.set(target.i, id);
+      if (target.tray !== undefined) this.trayed.set(target.tray, id);
+    };
+    if (!await this.play(stages, next, backedOff)) {
+      if (!machine.held) enlist();  // stopped after it had let go
+      return null;
+    }
     const placed = !byFingers || (await this.look(cameras.wrist)).some((d) => d.id === id);
-    if (placed && target.i !== undefined) team.shelved.set(target.i, id);
-    if (placed && target.tray !== undefined) this.trayed.set(target.tray, id);
+    if (placed) enlist();
     if (!placed) throw new Error(`The gripper's camera does not see ${name} where it was put down.`);
     return target;
   }
