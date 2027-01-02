@@ -532,24 +532,25 @@ class Planner:
                  for into, out in taking._ways(take, start, hold, True)]
         if not grips:
             raise taking._trouble(take, start, options[0][0], True)
-        grips.sort(key=lambda grip: np.abs(grip[2][0] - start).max())
         below = pile_below(take) if stays else []
-        reached = False
+        # Whether the book can be put there is quick to tell. To find the way to it is not, so that comes later.
+        fitting = [hold for holds, target in options for hold in holds if there._fits(hold, target, below)]
+        if not fitting:
+            raise there.with_books(below)._trouble(options[0][1].seen_from(there.base), HOME, options[0][0], False)
+        grips = [grip for grip in grips if any(grip[0] is hold for hold in fitting)]
+        grips.sort(key=lambda grip: np.abs(grip[2][0] - start).max())
         for hold, target, into, out in grips:
             try:
                 approach = away[:-1] + approaching.joint_path(start, into[0])
                 folding = None if stays else taking.joint_path(out[-1], HOME, hold.book)
                 placing = there._place(out[-1] if stays else HOME, hold, target, below)
             except PlanningError:
-                reached = True
                 continue
             if placing is None:
                 continue
             stages = [("approach", approach, None), ("reach", into, hold.actions[0]), ("lift", out, None)]
             stages += placing if stays else [("fold", folding, None)]
             return self._timed(stages), target, None if stays else options[0][0].index(hold)
-        if not reached:
-            raise there.with_books(below)._trouble(options[0][1].seen_from(there.base), HOME, options[0][0], False)
         raise PlanningError("The arm can reach both places, but found no collision-free way between them.", "put")
 
     def place_book(self, joints, hold, put):
@@ -559,6 +560,12 @@ class Planner:
         if placing is None:
             raise self._trouble(put.seen_from(self.base), HOME, holds, False)
         return self._timed(placing)
+
+    def _fits(self, hold, put, below=()):
+        """Whether the arm can put a book it has like this to `put`, wherever it comes from."""
+        target = put.seen_from(self.base)
+        placing = self.with_books([*below, *pile_below(target)], book_box(target))
+        return any(True for _ in placing._ways(target, HOME, hold, False))
 
     def _place(self, start, hold, put, below=()):
         """Stages from holding a book at `start` to the arm being home again, or None if `put` is out of reach."""

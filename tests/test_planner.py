@@ -194,6 +194,13 @@ def test_occupied_place(planner):
     assert e.value.target == "put"
 
 
+def test_looks_for_no_way_to_an_occupied_place(planner, monkeypatch):
+    # That takes long, and the robot stands still meanwhile.
+    monkeypatch.setattr(Planner, "joint_path", lambda *args: pytest.fail("It looked for a way."))
+    with pytest.raises(PlanningError, match="too close to the place"):
+        Planner(planner.robot, [SLOTS[10]]).move_book(HOME, Place(MIDDLE, 0), SLOTS[10])
+
+
 def test_goes_home_from_between_the_shelves(planner):
     here, picking, there, placing = carry_over(planner, Place(MIDDLE, 0), SLOTS[10])
     for name, planner, stages in (("insert", there, placing), ("lift", here, picking)):
