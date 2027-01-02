@@ -7,18 +7,18 @@ import math
 import cv2
 import numpy as np
 
-from .cell import CELL, RACKS, TABLE
+from .cell import CELL, RACKS, TABLE, TABLE_MIDDLES, TABLES, from_table
 from .drive import BASE, Obstacle, RoundedObstacle
 
 THING_ROOM = BASE["folded_radius"] + 0.05  # m from the middle of the robot to an unknown thing: it may be as high as the arm
-SLACK = 0.15           # m that the racks and the table may be off the map
+SLACK = 0.15           # m that the racks and the tables may be off the map
 GAP = 0.25             # m between points of one thing
 PLINTH = 0.02          # m that the plinth of a rack, which the scanner sees, is behind the rack's front
 GATES = [0.5] * 15 + [0.25] * 15  # m from a wall up to which a point may belong to it, in each round of fitting
 ROBOT_SIZE = 0.5       # m around the middle of another robot, in which the scanner sees that one
 ENOUGH = 15            # points on walls that it takes to fit the scan to the map
 CELL_SIZE = 0.01       # m, of the grid in which the scan is compared with the map
-LEG = 0.04             # m from the edge of the table to the middle of a leg
+LEG = 0.04             # m from the edge of a table to the middle of a leg
 SURE, CLOSE = 0.5, 0.06    # share of the points on walls, and m they may be off, to believe where the robot is by that
 MOST_SLIP = 0.48, 0.28  # m and rad that the robot may be off
 # Rounds of the search: how far it goes in m and rad, in how many steps each way (x, y, turn), and m that a point may be off.
@@ -26,17 +26,16 @@ SEARCH = [(*MOST_SLIP, (6, 6, 7), 0.1), (0.08, 0.04, (2, 2, 2), 0.06), (0.04, 0.
 
 
 def _footprints():
-    """What the map has on the floor: (centre, yaw, half size) of the racks from their plinths on, and of the table."""
+    """What the map has on the floor: (centre, yaw, half size) of the racks from their plinths on, and of the tables."""
     size = CELL["rack"]
     depth = size["depth"] - PLINTH
     found = [(rack.origin[:2] + rack.direction[:2] * (PLINTH + depth / 2), rack.yaw, (depth / 2, size["width"] / 2)) for rack in RACKS]
-    (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
-    return found, ((x0 + x1) / 2, (y0 + y1) / 2), ((x1 - x0) / 2, (y1 - y0) / 2)
+    half = [(high - low) / 2 for low, high in (TABLE["x"], TABLE["y"])]
+    return found, [(TABLE_MIDDLES[name], yaw, half) for name, (_, _, yaw) in TABLES.items()]
 
 
-RACK_FOOTPRINTS, TABLE_CENTRE, TABLE_HALF = _footprints()
-KNOWN = [Obstacle(centre, yaw, np.add(half, SLACK)) for centre, yaw, half in RACK_FOOTPRINTS]
-KNOWN.append(Obstacle(TABLE_CENTRE, 0, np.add(TABLE_HALF, SLACK)))
+RACK_FOOTPRINTS, TABLE_FOOTPRINTS = _footprints()
+KNOWN = [Obstacle(centre, yaw, np.add(half, SLACK)) for centre, yaw, half in (*RACK_FOOTPRINTS, *TABLE_FOOTPRINTS)]
 
 
 def _walls():
@@ -87,15 +86,16 @@ def without_robots(points, robots):
 def _distance_field():
     """How far each cell of a grid on the floor is from the nearest rack or table leg, and the corner where the grid starts."""
     starts, ends = WALLS
-    low, high = starts.min(axis=0) - 1, starts.max(axis=0) + 1
+    (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
+    corners = [(x, y) for x in (x0 + LEG, x1 - LEG) for y in (y0 + LEG, y1 - LEG)]
+    legs = np.vstack([from_table(name, corners) for name in TABLES])
+    low, high = np.vstack([starts, legs]).min(axis=0) - 1, np.vstack([starts, legs]).max(axis=0) + 1
     picture = np.full(np.ceil((high - low) / CELL_SIZE).astype(int)[::-1], 255, np.uint8)
     at = lambda point: tuple(int(v) for v in np.round((np.asarray(point) - low) / CELL_SIZE))
     for start, end in zip(starts, ends):
         cv2.line(picture, at(start), at(end), 0)
-    (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
-    for leg in ((x, y) for x in (x0 + LEG, x1 - LEG) for y in (y0 + LEG, y1 - LEG)):
-        if (np.array(leg) < high).all():
-            cv2.circle(picture, at(leg), round(LEG / 2 / CELL_SIZE), 0)
+    for leg in legs:
+        cv2.circle(picture, at(leg), round(LEG / 2 / CELL_SIZE), 0)
     return cv2.distanceTransform(picture, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL_SIZE, low
 
 
@@ -109,7 +109,7 @@ def moved(points, before, after):
 
 
 def find_base(points, base, robots=()):
-    """Where the robot is, by which pose puts most of what it scanned on the racks and the table of the map. None if that does not tell.
+    """Where the robot is, by which pose puts most of what it scanned on the racks and the tables of the map. None if that does not tell.
 
     `base` is where it believes to be, and where the `points` are seen from. It searches around that, ever finer."""
     points = without_robots(points, robots)

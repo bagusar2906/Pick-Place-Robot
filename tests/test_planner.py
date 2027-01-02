@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLE_BOX, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, thickness_of
+from server.cell import CELL, HEIGHT, PARKING, RACKS, SLOTS, SPOTS, TABLE, TABLES, TABLE_BOXES, THICKNESS, TRAY_BOX, TRAY_SLOTS, Place, book_box, from_table, parking_for, thickness_of
 from server.drive import BASE, OBSTACLES, ROBOT_ROOM, are_close, drive, find_way, robot_at
 from server.kinematics import Robot, level_pose, translation
 from server.planner import HOME, Planner, PlanningError, cup_holds, finger_holds
@@ -76,7 +76,7 @@ def room_pose(planner, base, q):
 
 def carry_over(planner, take, put, others=(), off=(0, 0, 0)):
     """Moves a book between parking places, checking everything. `off` is how badly the robot parks at the second."""
-    first, last = (PARKING[place.rack or "table"] for place in (take, put))
+    first, last = (PARKING[parking_for(place)] for place in (take, put))
     here = Planner(planner.robot, others, first)
     picking, _, hold = here.move_book(HOME, take, put)
     assert [(s["name"], s["gripper"]) for s in picking] == [("approach", None), ("reach", "close"), ("lift", None), ("fold", None)]
@@ -128,7 +128,7 @@ def test_every_place_to_the_tray_and_back(planner, index):
     others = [other for other in places if other is not place]
     others += [replace(other, thickness=thickness_of(i + 1)) for i, other in enumerate(TRAY_SLOTS) if i != on_tray]
     off = np.random.default_rng(index).uniform(-1, 1, 3) * (0.03, 0.03, 0.045)
-    base = tuple(np.add(PARKING[place.rack or "table"], off))
+    base = tuple(np.add(PARKING[parking_for(place)], off))
     onto_tray_and_back(planner, place, replace(TRAY_SLOTS[on_tray], thickness=place.thickness), others, base)
 
 
@@ -217,7 +217,8 @@ def test_start_inside_the_table(planner):
 def test_boxes_turn_with_their_book():
     box = book_box(Place((1, 1, 0.5), math.pi / 2))
     assert box.hit_by(np.array([[1], [1.07], [0.5]])) and not box.hit_by(np.array([[1.07], [1], [0.5]]))
-    assert TABLE_BOX.hit_by(np.array([[0.8], [0], [0.5]])) and CELL["table"]["top"] == 0.6
+    assert TABLE_BOXES["main table"].hit_by(np.array([[0.8], [0], [0.5]])) and TABLE_BOXES["side table"].hit_by(np.array([[0.9], [2.7], [0.5]]))
+    assert not TABLE_BOXES["side table"].hit_by(np.array([[0.9], [2.2], [0.5]])) and CELL["table"]["top"] == 0.6
 
 
 def piled(level, flat="front", angle=-29, yaw=None):
@@ -386,3 +387,34 @@ def test_quick_check_for_books_misses_nothing():
             assert planner.hits_book(parts, margin) == hit
             hits += hit
     assert 10 < hits < 590
+
+
+def on_side_table(place):
+    """The place on the side table that is the same to the robot there as `place` is at the main table."""
+    return replace(place, position=(*from_table("side table", [place.position[:2]])[0], place.position[2]), yaw=place.yaw + TABLES["side table"][2])
+
+
+@pytest.mark.parametrize("index", range(0, len(SLOTS), 20))
+def test_side_table_to_the_racks_and_back(planner, index):
+    spots = [on_side_table(spot) for spot in SPOTS]
+    spot, slot = spots[index // 20 % len(spots)], SLOTS[index]
+    others = [*SPOTS, *(other for other in spots if other is not spot), *(other for other in SLOTS if other is not slot)]
+    carry_over(planner, spot, slot, others)
+    carry_over(planner, slot, spot, others)
+
+
+def test_from_one_table_to_the_other(planner):
+    carry_over(planner, SPOTS[2], on_side_table(SPOTS[1]))
+
+
+def test_piles_on_the_side_table(planner):
+    there = Planner(planner.robot, [on_side_table(SPOTS[4])], PARKING["side table"])
+    lying, standing = on_side_table(piled(2)), on_side_table(SPOTS[2])
+    assert [s["name"] for s in there.move_book(HOME, lying, standing)[0]][-3:] == ["stand", "retreat", "home"]
+    assert [s["name"] for s in there.move_book(HOME, standing, lying)[0]][-3:] == ["lay", "retreat", "home"]
+    with pytest.raises(PlanningError, match="not parked"):
+        planner.move_book(HOME, lying, standing)
+
+
+def test_side_table_to_the_tray_and_back(planner):
+    onto_tray_and_back(planner, on_side_table(SPOTS[3]), TRAY_SLOTS[1], [], PARKING["side table"])

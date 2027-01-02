@@ -1,13 +1,13 @@
 """Finds the ArUco tags on the books in the camera images.
 
 Every book has the same tag on its top edge and its spine, and others on its covers, so that the
-camera above the table sees one whether the book stands or lies. Its position and lens are known
+camera above a table sees one whether the book stands or lies. Its position and lens are known
 (camera.json) and so is the height of a standing book, so each tag corner is found by following its
 pixel's ray down to that height. The size of a cover's tag tells how high it is, and so what the book lies on.
 This needs no depth and has no mirror ambiguity. The camera on the wrist reads the tag on the spine,
 to tell which book is in front of the gripper.
 
-The camera on the base looks for the two tags on each rack and on the table. From where they appear in the
+The camera on the base looks for the two tags on each rack and table. From where they appear in the
 picture follows where the robot is. That is relative to the rack it sees: if the rack is not quite where the
 map has it, the result is the place on the map from which things would look the same.
 """
@@ -18,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, RACK, SLOTS, TABLE, tag_size, thickness_of, to_base
+from .cell import CELL, HEIGHT, LANDMARKS, LENGTH, MAIN_TABLE, RACK, SLOTS, TABLE, TABLES, from_table, tag_size, thickness_of, to_base
 
 SETTINGS = json.loads((Path(__file__).parent.parent / "static" / "assets" / "camera.json").read_text())
 # The covers' tags are 60 mm wide. The camera sees them 0.2 mm smaller, which would make a pile seem 4 mm lower.
@@ -32,6 +32,8 @@ MAX_PIXEL_ERROR = 2.0
 # From a picture's grey values to light. In the picture itself white looks wider than it is where it blurs into black.
 _V = np.arange(256) / 255
 TO_LIGHT = np.round(255 * np.where(_V <= 0.04045, _V / 12.92, ((_V + 0.055) / 1.055) ** 2.4)).astype(np.uint8)
+SHADOW_SHIFT = 0.8       # pixels between a corner in the picture and by light, from which a shadow is to blame
+REFINING = cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 30, 0.01
 HEIGHT_TOLERANCE = 0.01  # m, for the height of a cover. The thinnest book is 0.03
 MOST_SKEW = 1.05         # longest to shortest side of a cover's tag. More means that the book is tilted
 
@@ -78,8 +80,10 @@ class Vision:
                 parameters.adaptiveThreshConstant = 2  # with the usual 7 it misses a tag of a rack now and then
             self.detectors[view] = cv2.aruco.ArucoDetector(DICTIONARY, parameters)
 
-    def detect(self, encoded, view="table"):
-        """Books in an encoded (JPEG or PNG) image from camera `view`. Raises ValueError for bad input."""
+    def detect(self, encoded, view="table", at=MAIN_TABLE):
+        """Books in an encoded (JPEG or PNG) image from camera `view`, for "table" the one above the table `at`. Raises ValueError for bad input."""
+        if view == "table" and at not in TABLES:
+            raise ValueError(f"at must be one of {', '.join(TABLES)}")
         camera = self.cameras.get(view)
         found = {}
         for tag, pixels in self._tags(encoded, view):
@@ -88,7 +92,7 @@ class Vision:
             side, number = divmod(tag, MOST_BOOKS)
             book = {"id": number, "name": f"BOOK-{number:03d}", "corners": np.round(pixels, 2).tolist()}
             if view == "table":
-                book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number))
+                book |= self._locate(camera, pixels, COVERS.get(side), thickness_of(number), at)
             # The camera above can also see the top edge of a book that lies, at a slant. Keep the better tag.
             if number not in found or book.get("on_table") and not found[number].get("on_table"):
                 found[number] = book
@@ -188,9 +192,24 @@ class Vision:
             raise ValueError("the body is not a readable image")
         if image.shape[::-1] != camera.size:
             raise ValueError("the image must be {} x {} pixels".format(*camera.size))
-        corners, ids, _ = self.detectors[view].detectMarkers(TO_LIGHT[image])
-        return sorted(((tag, pixels.reshape(4, 2)) for tag, pixels in zip([] if ids is None else ids.ravel().tolist(), corners)),
-                      key=lambda item: item[0])
+        light = TO_LIGHT[image]
+        found = self._markers(light, view)
+        if view == "table":
+            # Where the edge of a shadow runs over a tag, its white in the shadow is darker than it should be. In the
+            # picture itself that matters less. Only the corners are better measured by light.
+            # If they are far apart, the edge of the shadow was taken for the tag's.
+            exact = dict(found)
+            for tag, pixels in self._markers(image, view):
+                if tag not in exact:
+                    exact[tag] = cv2.cornerSubPix(light, pixels.reshape(4, 1, 2).copy(), (3, 3), (-1, -1), REFINING).reshape(4, 2)
+                astray = np.linalg.norm(exact[tag] - pixels, axis=1) > SHADOW_SHIFT
+                exact[tag] = np.where(astray[:, None], pixels, exact[tag])
+            found = list(exact.items())
+        return sorted(found, key=lambda item: item[0])
+
+    def _markers(self, image, view):
+        corners, ids, _ = self.detectors[view].detectMarkers(image)
+        return [(tag, pixels.reshape(4, 2)) for tag, pixels in zip([] if ids is None else ids.ravel().tolist(), corners)]
 
     def _measure(self, camera, pixels, height, true_size):
         """Centre, direction and relative size of a tag lying at `height`."""
@@ -200,8 +219,8 @@ class Vision:
         size = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1).mean()
         return points.mean(axis=0)[:2], math.atan2(along[1], along[0]), size / true_size
 
-    def _locate(self, camera, pixels, cover, thickness):
-        """The place of a book on the table, from the tag on its top edge or on the cover that is up."""
+    def _locate(self, camera, pixels, cover, thickness, table):
+        """The place of a book on a table, from the tag on its top edge or on the cover that is up."""
         bottom = 0.0  # height above the table of what the book is on
         if cover:
             # A tag that looks larger than it would on the table is nearer to the camera.
@@ -224,9 +243,11 @@ class Vision:
             centre, yaw, size = self._measure(camera, pixels, TABLE["top"] + HEIGHT, tag_size(thickness))
             plausible = abs(size - 1) < SIZE_TOLERANCE
             z = TABLE["top"] + HEIGHT / 2
+        # All this is as seen from where the robot parks at the table.
         x, y = centre
+        (room_x, room_y), yaw = from_table(table, [centre])[0], math.remainder(yaw + TABLES[table][2], 2 * math.pi)
         return {
-            "position": [round(float(x), 5), round(float(y), 5), round(float(z), 5)], "yaw": round(yaw, 5), "thickness": thickness,
+            "position": [round(float(room_x), 5), round(float(room_y), 5), round(float(z), 5)], "yaw": round(yaw, 5), "thickness": thickness, "table": table,
             "flat": cover, "on_pile": bool(bottom > 0),
             "on_table": bool(plausible and TABLE["x"][0] < x < TABLE["x"][1] and TABLE["y"][0] < y < TABLE["y"][1]),
         }

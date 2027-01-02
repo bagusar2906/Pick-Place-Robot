@@ -1,5 +1,6 @@
 import json
 import math
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -207,3 +208,33 @@ def test_tags_of_racks_side_by_side_do_not_touch():
         for other in sides[i + 1:]:
             if one["angle"] == other["angle"]:
                 assert math.dist(one["position"], other["position"]) > 2 * marks["rack"] + marks["face"] + 2 * 0.04 + 0.01
+
+
+def test_finds_books_on_the_side_table(vision):
+    """The camera there has the same view as the one above the main table."""
+    x, y, yaw = PARKING["side table"]
+    (found,) = vision.detect(photo(vision.cameras["table"], [(5, flat(0.8, 0.2, 0.3))]), at="side table")
+    assert math.dist(found["position"], (x - 0.2, y + 0.8, TABLE["top"] + HEIGHT / 2)) < 0.001
+    assert abs(found["yaw"] - yaw - 0.3) < 0.03 and found["on_table"] and found["table"] == "side table"
+    with pytest.raises(ValueError, match="at must be"):
+        vision.detect(photo(vision.cameras["table"], []), at="left")
+
+
+def test_every_landmark_has_a_tag_of_its_own():
+    tags = [tag for place in LANDMARKS.values() for tag in place]
+    patterns = json.loads((Path(__file__).parent.parent / "static" / "assets" / "tags.json").read_text())
+    assert sorted(tags) == list(range(901, 921)) and len(patterns) == 921 and list(LANDMARKS["side table"]) == [919, 920]
+
+
+@pytest.mark.parametrize("edge", np.linspace(-0.04, 0.04, 17).round(3))
+@pytest.mark.parametrize("dark", [0.3, 0.4, 0.5])
+def test_finds_a_tag_on_the_edge_of_a_shadow(vision, edge, dark):
+    camera = vision.cameras["table"]
+    x, y = 0.75, 0.1
+    image = cv2.imdecode(np.frombuffer(photo(camera, [(301, flat(x, y, 0.4, TABLE["top"] + thickness_of(1)))]), np.uint8), cv2.IMREAD_GRAYSCALE)
+    column = round(camera.to_pixels([(x, y + edge, TABLE["top"] + thickness_of(1))])[0][0])
+    light = (image / 255) ** 2.2
+    light[:, :column] *= dark
+    (found,) = vision.detect(cv2.imencode(".png", (255 * light ** (1 / 2.2)).astype(np.uint8))[1].tobytes())
+    centre = np.subtract((x, y), CELL["book"]["cover_tag"] * np.array([-math.sin(0.4), math.cos(0.4)]))
+    assert found["on_table"] and math.dist(found["position"][:2], centre) < 0.002 and abs(found["yaw"] - 0.4) < 0.02

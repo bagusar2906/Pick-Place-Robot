@@ -7,11 +7,11 @@ import math
 
 import numpy as np
 
-from .cell import CELL, PARKING, RACKS, TABLE
+from .cell import CELL, PARKING, RACKS, TABLE, TABLE_MIDDLES, TABLES
 
 BASE = CELL["base"]
 SAMPLE_PERIOD = 0.05  # time between path points (s)
-# Around the table only the base counts, as the folded arm and its book pass above it. Racks are higher.
+# Around a table only the base counts, as the folded arm and its book pass above it. Racks are higher.
 TABLE_ROOM = math.hypot(BASE["length"], BASE["width"]) / 2 + 0.05
 RACK_ROOM = BASE["folded_radius"] + 0.03
 ROBOT_ROOM = 2 * BASE["folded_radius"] + 0.03  # between the middles of two robots, whichever way their arms point
@@ -77,8 +77,8 @@ def are_close(one, other):
 
 
 def _obstacles():
-    (x0, x1), (y0, y1) = TABLE["x"], TABLE["y"]
-    found = [Obstacle(((x0 + x1) / 2, (y0 + y1) / 2), 0, ((x1 - x0) / 2, (y1 - y0) / 2), TABLE_ROOM)]
+    half = [(high - low) / 2 for low, high in (TABLE["x"], TABLE["y"])]
+    found = [Obstacle(TABLE_MIDDLES[name], yaw, half, TABLE_ROOM) for name, (_, _, yaw) in TABLES.items()]
     size = CELL["rack"]
     for rack in RACKS:
         centre = rack.origin[:2] + rack.direction[:2] * size["depth"] / 2

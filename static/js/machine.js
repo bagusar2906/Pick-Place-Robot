@@ -19,7 +19,7 @@ const FINGERS = /driver|spring_link|follower/;
 export const off = (most) => (2 * Math.random() - 1) * most;
 
 export class Machine {
-  /** The first robot starts at the table, others at their waiting place. */
+  /** The first robot starts at the main table, others at their waiting place. */
   constructor(sim, robot, index) {
     Object.assign(this, { sim, robot, index, cell: sim.cell });
     const { cell } = this;

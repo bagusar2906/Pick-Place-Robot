@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pytest
 
-from server.cell import PARKING
+from server.cell import PARKING, TABLES, from_table
 from server.drive import OBSTACLES, drive
 from server.floor import RACK_FOOTPRINTS, THING_ROOM, find_base, find_things, obstacle
 from server.planner import HOME, Planner, PlanningError
@@ -19,7 +19,7 @@ def outline(centre, yaw, half):
 
 def scan(base, things=(), error=(0, 0, 0), noise=0.005):
     """What the scanner sees from `base`, put where a robot that is `error` off believes it is."""
-    legs = [((x, y), 0, (0.02, 0.02)) for x in (0.54, 1.01) for y in (-0.46, 0.46)]
+    legs = [(leg, 0, (0.02, 0.02)) for name in TABLES for leg in from_table(name, [(x, y) for x in (0.54, 1.01) for y in (-0.46, 0.46)])]
     walls = [wall for shape in (*RACK_FOOTPRINTS, *legs, *things) for wall in outline(*shape)]
     rng, points = np.random.default_rng(1), []
     believed = np.add(base, error)
@@ -134,7 +134,7 @@ def test_does_not_guess_its_place():
 
 
 def test_drives_around_the_first_row_to_the_second():
-    for start in ("table", "left", "right", "back left"):
+    for start in ("main table", "side table", "left", "right", "back left"):
         for goal in ("far back left", "far back right"):
             way = [p["base"] for p in drive(PARKING[start], PARKING[goal])]
             assert max(abs(y) for x, y, _ in way if x < -3.5) > 1.4

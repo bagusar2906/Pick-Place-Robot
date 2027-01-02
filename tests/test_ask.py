@@ -78,8 +78,8 @@ def test_knows_books_on_the_tray():
 
 
 def test_checks_actions():
-    many = [{"id": n, "title": "Law", "color": "red", "place": "left"} for n in range(20)]
-    for actions in ([move("table", *range(12))], [move("attic", 1)], [move("left")], [move("left", 99)], [{"do": "drive", "to": "racks"}]):
+    many = [{"id": n, "title": "Law", "color": "red", "place": "left"} for n in range(30)]
+    for actions in ([move("table", *range(21))], [move("side table", *range(12))], [move("side table rack", 1)], [move("attic", 1)], [move("left")], [move("left", 99)], [{"do": "drive", "to": "racks"}]):
         with pytest.raises(NotUnderstood):
             check(actions, many)
 
@@ -172,3 +172,18 @@ async def test_rejects_bad_input(page, body):
 def test_asks_which_back_rack(text):
     with pytest.raises(NotUnderstood, match="Which one.*far back right"):
         understand(text, BOOKS)
+
+
+@pytest.mark.parametrize("text, actions", [
+    ("bring chess to the side table", [move("side table", 2)]), ("put book 5 on the main table", [move("main table", 5)]),
+    ("clear the side table", [move("racks", 5)]), ("clear the table", [move("racks", 1, 5)]), ("clear both tables", [move("racks", 1, 5)]),
+    ("put the books from the main table in the left rack", [move("left", 1)]), ("drive to the side table", [{"do": "drive", "to": "side table"}]),
+    ("move all books from the main table to the side table", [move("side table", 1)]), ("bring me two red books", [move("table", 6, 10)]),
+])
+def test_two_tables(text, actions):
+    books = [book | {"place": {1: "main table", 5: "side table"}.get(book["id"], book["place"])} for book in BOOKS]
+    assert check(understand(text, books), books) == actions
+
+
+def test_describes_tables():
+    assert describe([move("side table", 2)], BOOKS) == "Taking Chess to the side table."

@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 
 const PILE_LIFT = 0.002;
-const SPOT_GAP = 0.17;   // m between a free spot on the table and the next book
+const SPOT_GAP = 0.17;   // m between a free spot on a table and the next book
 const PILE_GAP = 0.22;   // the same for a new pile
 const NICE_PILE = 0.1;   // m, height of a pile before another one is started
 const APPROACH = 0.6;    // m in front of a parking place, where the robot stops to look at the tags
@@ -12,7 +12,7 @@ const IN_SIGHT = 1.1;    // m from a parking place, from which the robot believe
 const LIKELY = 0.3;      // m and rad by which its wheels may have misled it
 const AT_PLACE = 0.35;   // m from a parking place or waiting place within which the robot takes it up
 const ROOM = 0.57;       // m from the middle of the base that have to stay free: the folded arm turns in there
-const ON_MAP = 0.25;     // m around the racks and the table in which the scanner sees those
+const ON_MAP = 0.25;     // m around the racks and the tables in which the scanner sees those
 const TURNED = 0.2;      // rad that it turns without checking, before a long way
 const LONG = 1.2;        // m that the robot drives straight without checking by its scanner where it is
 const PATIENCE = 20;     // s to wait for something to get out of the way
@@ -25,7 +25,7 @@ const place = ({ x, y, z, turn }) => ({ position: [x, y, z], yaw: turn });
 const placeOf = ({ position, yaw, flat, thickness }) => ({ position, yaw, flat, thickness });
 const distance = ({ x, y }, { position }) => Math.hypot(position[0] - x, position[1] - y);
 const describe = ({ rack, shelf, place: at }) => `${rack} rack, shelf ${shelf}, place ${at}`;
-const titleOf = (name) => (name === 'table' ? 'table' : `${name} rack`);
+const titleOf = (name) => (name.endsWith('table') ? name : `${name} rack`);
 
 export async function post(url, body) {
   const response = await fetch(url, {
@@ -37,10 +37,10 @@ export async function post(url, body) {
   throw Object.assign(error, { noMotion: response.status === 422, target: reply.target, things: reply.things });
 }
 
-/** Whether a point on the floor belongs to the racks or the table of the map. */
-function mapOf({ table, rack }) {
+/** Whether a point on the floor belongs to the racks or the tables of the map. */
+function mapOf({ table, tableMiddles, rack }) {
   const mapped = [
-    { x: (table.x[0] + table.x[1]) / 2, y: (table.y[0] + table.y[1]) / 2, turn: 0, half: [(table.x[1] - table.x[0]) / 2, (table.y[1] - table.y[0]) / 2] },
+    ...tableMiddles.map((at) => ({ ...at, half: [(table.x[1] - table.x[0]) / 2, (table.y[1] - table.y[0]) / 2] })),
     ...rack.sides.map(({ angle, position: [x, y] }) => {
       const turn = angle / DEGREES, middle = rack.depth / 2;
       return { x: x + middle * Math.cos(turn), y: y + middle * Math.sin(turn), turn, half: [middle, rack.width / 2] };
@@ -54,6 +54,7 @@ function mapOf({ table, rack }) {
 export class Worker {
   constructor(team, machine, cameras, color) {
     Object.assign(this, { team, machine, cameras, color, cell: team.cell, index: machine.index, number: machine.index + 1 });
+    this.tableCameras = this.cell.tables.map(({ name }) => cameras[name]);
     this.trayed = new Map();  // its list of what is on its tray: place on the tray -> book id
     this.text = '';           // what it is doing
     this.plans = new THREE.Group();  // the way it means to drive, and what it drives around
@@ -83,6 +84,9 @@ export class Worker {
 
   isHome() { return this.machine.robot.angles.every((angle, i) => Math.abs(angle - this.cell.robot.home[i]) < 0.01); }
 
+  /** Whether it is on its way, with the arm folded. It checks its place by the tags before the arm works again. */
+  isRolling() { return this.steady === null && this.isHome() && Boolean(this.machine.run) && /^(Driving|Parking)/.test(this.text); }
+
   trayWith(id) { return [...this.trayed].find(([, other]) => other === id)?.[0]; }
 
   freeTray() { return this.cell.traySlots.map((_, tray) => ({ tray })).filter(({ tray }) => !this.trayed.has(tray)); }
@@ -95,7 +99,19 @@ export class Worker {
     return seen;
   }
 
-  lookAtTable() { return this.look(this.cameras.table); }
+  /** What the cameras above the tables saw last. A book that is seen on a table counts as being there. */
+  onTables() {
+    const seen = new Map();
+    for (const { detections } of this.tableCameras) for (const found of detections) if (!seen.get(found.id)?.on_table) seen.set(found.id, found);
+    return [...seen.values()];
+  }
+
+  async lookAtTables() {
+    await Promise.all(this.tableCameras.map((camera) => this.look(camera)));
+    const seen = this.onTables();
+    for (const { id, table, on_table: onTable } of seen) if (onTable) this.team.lastTable.set(id, table);
+    return seen;
+  }
 
   requestPlan(body) { return post('/api/plan', { joints: this.machine.robot.angles, base: this.machine.belief, ...body }); }
 
@@ -139,7 +155,7 @@ export class Worker {
   }
 
   async fold() {
-    return this.isHome() || Boolean(this.machine.held) || this.goHome(await this.lookAtTable());
+    return this.isHome() || Boolean(this.machine.held) || this.goHome(await this.lookAtTables());
   }
 
   // --- finding its own place --------------------------------------------------------
@@ -409,15 +425,15 @@ export class Worker {
 
   // --- moving books ---------------------------------------------------------------
 
-  /** The books the camera sees on the table. If this robot's arm may hide some, it gets out of the way first. */
+  /** The books the cameras see on the tables. If this robot's arm may hide some, it gets out of the way first. */
   async survey() {
     const { team } = this;
-    let seen = await this.lookAtTable();
+    let seen = await this.lookAtTables();
     const missing = () => team.sim.books.some((book) => !team.isStored(book.id) && !team.sim.isHeld(book) && !seen.some(({ id }) => id === book.id));
-    if ((this.place === 'table' || team.workers.length === 1) && missing() && !this.isHome()) {
+    if ((this.cell.isTable(this.place) || team.workers.length === 1) && missing() && !this.isHome()) {
       this.say('Some books are hidden. Moving the arm out of the way…');
       await this.goHome(seen);
-      if (!this.stopped) seen = await this.lookAtTable();
+      if (!this.stopped) seen = await this.lookAtTables();
     }
     // Somebody took these out of where the lists have them.
     for (const { id, on_table: onTable } of seen) if (onTable) team.forget(id);
@@ -435,26 +451,32 @@ export class Worker {
       .sort((a, b) => cost(a) - cost(b));
   }
 
-  /** Free places for a standing book. With `roomy`, those furthest from everything come first. */
-  standingPlaces(seen, roomy) {
+  /** Puts places on the tables in order: first where the robot is, last where the other one is. Without those that are not on the table `only`, if given. */
+  byTable(places, only) {
+    const cost = ({ table }) => (table === this.place ? 0 : this.isTaken(table) ? 2 : 1);
+    return places.filter(({ table }) => !only || table === only).sort((a, b) => cost(a) - cost(b));
+  }
+
+  /** Free places for a standing book, on any table or `only` on one. With `roomy`, those furthest from everything come first. */
+  standingPlaces(seen, roomy, only) {
     const room = (spot) => Math.min(1, ...seen.map((book) => distance(spot, book) - (book.flat ? 0.05 : 0)));
     const free = this.cell.spots.filter((spot) => room(spot) > SPOT_GAP);
-    return roomy ? free.sort((a, b) => room(b) - room(a)) : free;
+    return this.byTable(roomy ? free.sort((a, b) => room(b) - room(a)) : free, only);
   }
 
   /** Where a book of this thickness can lie: on low piles first, then where a new pile can start, then on higher piles. */
-  lyingPlaces(seen, thickness) {
+  lyingPlaces(seen, thickness, only) {
     const { table: { top }, piles, pileSpots } = this.cell;
     const tops = seen.filter((book) => book.flat && book.on_table)
       .map((book) => ({ book, height: book.position[2] + book.thickness / 2 - top }))
       .filter(({ height }) => height + thickness <= piles.height)
       // The height is measured to a few mm, so the book is let go a little above it.
       .map(({ book, height }) => ({
-        x: book.position[0], y: book.position[1], z: top + height + PILE_LIFT + thickness / 2, turn: book.yaw,
+        x: book.position[0], y: book.position[1], z: top + height + PILE_LIFT + thickness / 2, turn: book.yaw, table: book.table,
         cost: height < NICE_PILE ? 0 : 1 + height }));
     const starts = pileSpots.filter((spot) => seen.every((book) => distance(spot, book) > PILE_GAP))
       .map((spot) => ({ ...spot, z: top + thickness / 2, cost: 1 }));
-    return [...tops, ...starts].sort((a, b) => a.cost - b.cost);
+    return this.byTable([...tops, ...starts].sort((a, b) => a.cost - b.cost), only);
   }
 
   /** The first of `targets` for which `plan` finds a motion: { target, stages, hold }. */
@@ -484,21 +506,21 @@ export class Worker {
 
   async carryOnce(id, take, choose, toPut, where, seen, { team, cell, machine, cameras }) {
     const name = team.nameOf(id), fromTray = take.tray !== undefined;
-    const placeName = (slot) => (slot === undefined ? 'table' : cell.slots[slot].rack);
+    const placeName = ({ i, slot = i, table }) => (slot === undefined ? table : cell.slots[slot].rack);
     const reserve = ({ i }) => { if (i !== undefined) team.reserved.set(i, this); };  // so that the other robot does not fill it
     const forget = () => (fromTray ? this.trayed.delete(take.tray) : team.shelved.delete(take.slot));
     this.clearStages();
     let targets = choose(seen);
     reserve(targets[0]);
-    const station = placeName(fromTray ? targets[0].i : take.slot);
+    const station = placeName(fromTray ? targets[0] : take);
     if (this.steady !== station) {
       if (!await this.park(station, seen)) return null;
       // The other robot may have been busy meanwhile.
-      seen = (await this.lookAtTable()).filter((book) => book.id !== id);
+      seen = (await this.lookAtTables()).filter((book) => book.id !== id);
       targets = choose(seen);
     }
     this.steady = station;
-    if (fromTray) targets = targets.filter(({ i }) => placeName(i) === station);
+    if (fromTray) targets = targets.filter((at) => placeName(at) === station);
     if (!targets.length) throw new Error(`There is no free place for ${name} any more.`);
     this.say(`Planning for ${name}…`);
     let others = this.othersThan(id, seen);
@@ -531,12 +553,12 @@ export class Worker {
     if (hold !== null) {
       // The rest is planned once the robot has parked and measured where it stands.
       if (!await this.play(stages, next)) return null;
-      const goal = placeName(target.i);
+      const goal = placeName(target);
       if (!await this.park(goal, seen)) return null;
       this.steady = goal;
-      seen = (await this.lookAtTable()).filter((book) => book.id !== id);
+      seen = (await this.lookAtTables()).filter((book) => book.id !== id);
       others = this.othersThan(id, seen);
-      const there = choose(seen).filter((at) => placeName(at.i) === goal);
+      const there = choose(seen).filter((at) => placeName(at) === goal);
       const same = there.findIndex((at) => at.i !== undefined && at.i === target.i);
       if (same > 0) there.unshift(...there.splice(same, 1));
       if (!there.length) throw new Error(`There is no free place for ${name} any more.`);
@@ -556,13 +578,14 @@ export class Worker {
   }
 
   /**
-   * Takes book `id` `to` the "racks" (if given, to this `rack` or `slot`), the "table" or its "tray", in up to three moves: only
+   * Takes book `id` `to` the "racks" (if given, to this `rack` or `slot`), a table, given by its name or as "table" for any, or its "tray", in up to four moves: only
    * a standing book fits in a rack or on the tray, and only a standing one can be laid down.
    * Resolves to where it is now, or null if stopped.
    */
   async move(id, to, { rack = this.team.rack, slot: only } = {}) {
     const { team } = this;
     const name = team.nameOf(id), piling = team.isPiling;
+    const toTable = to !== 'racks' && to !== 'tray', goal = this.cell.isTable(to) ? to : '';
     const room = () => {
       if (to === 'tray') return this.freeTray();
       const free = this.freeSlots(only === undefined ? rack : '').filter(({ i }) => only === undefined || i === only);
@@ -570,13 +593,14 @@ export class Worker {
       return this.trayWith(id) === undefined ? free : free.sort((a, b) => (b.rack === this.landmark) - (a.rack === this.landmark));
     };
     const full = to === 'tray' ? 'The tray is full.' : rack ? `The ${rack} rack is full.` : 'The racks are full.';
-    if (to !== 'table' && !room().length) throw new Error(full);
-    // With the other robot at the table, its arm may hide the book.
-    if (this.others.length && !team.isStored(id) && this.steady !== 'table') {
-      if (!await this.park('table', await this.lookAtTable())) return null;
-      this.steady = 'table';
+    if (!toTable && !room().length) throw new Error(full);
+    // With the other robot at its table, that one's arm may hide the book.
+    const on = team.rackOf(id);
+    if (this.others.length && this.cell.isTable(on) && this.steady !== on) {
+      if (!await this.park(on, await this.lookAtTables())) return null;
+      this.steady = on;
     }
-    for (let moves = 0; moves < 3; moves++) {
+    for (let moves = 0; moves < 5; moves++) {
       const seen = await this.survey();
       if (this.stopped) return null;
       const slot = team.slotWith(id), tray = this.trayWith(id);
@@ -584,23 +608,24 @@ export class Worker {
       const book = team.isStored(id) ? null : seen.find((d) => d.id === id);
       if (book !== null) {
         if (!book) throw new Error(`The camera does not see ${name}. It may be under another book.`);
-        if (!book.on_table) throw new Error(`${name} is neither standing nor lying flat on the table.`);
-        if (to === 'table' && Boolean(book.flat) === piling) return 'the table';
+        if (!book.on_table) throw new Error(`${name} is neither standing nor lying flat on a table.`);
+        if (toTable && Boolean(book.flat) === piling && (!goal || book.table === goal)) return book.table;
       }
-      const take = book ? placeOf(book) : { ...(tray === undefined ? { slot } : { tray }), thickness: team.thicknessOf(id) };
+      const isMoving = book && goal && book.table !== goal;  // to another table
+      const take = book ? { ...placeOf(book), table: book.table } : { ...(tray === undefined ? { slot } : { tray }), thickness: team.thicknessOf(id) };
       let choose, toPut, where;
       if (book?.flat) {
-        [choose, toPut, where] = [(on) => this.standingPlaces(book.on_pile ? [...on, book] : on, to !== 'table'), place, () => `Standing ${name} up.`];
+        [choose, toPut, where] = [(on) => this.standingPlaces(book.on_pile ? [...on, book] : on, !toTable, book.table), place, () => `Standing ${name} up.`];
       } else if (to === 'tray') {
         [choose, toPut, where] = [room, (target) => target, () => `Taking ${name} to the tray.`];
       } else if (to === 'racks') {
         [choose, toPut, where] = [room, ({ i }) => ({ slot: i }), (target) => `Taking ${name} to the ${describe(target)}.`];
-      } else if (book) {
-        [choose, toPut, where] = [(on) => this.lyingPlaces(on, team.thicknessOf(id)), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
+      } else if (book && !isMoving) {
+        [choose, toPut, where] = [(on) => this.lyingPlaces(on, team.thicknessOf(id), book.table), (target) => ({ ...place(target), flat: 'any' }), () => `Laying ${name} down.`];
       } else {
-        [choose, toPut, where] = [(on) => this.standingPlaces(on, piling), place, () => `Taking ${name} to the table.`];
+        [choose, toPut, where] = [(on) => this.standingPlaces(on, piling, goal), place, (target) => `Taking ${name} to the ${target.table}.`];
       }
-      if (!choose(others).length) throw new Error(to !== 'table' && !book?.flat ? full : 'There is no free place on the table.');
+      if (!choose(others).length) throw new Error(!toTable && !book?.flat ? full : `There is no free place on the ${goal || 'tables'}.`);
       const target = await this.carry(id, take, choose, toPut, where, others);
       if (!target) return null;
       if (target.i !== undefined) return describe(target);
@@ -613,7 +638,7 @@ export class Worker {
   async checkRack(name) {
     const { team, cameras } = this;
     this.clearStages();
-    const seen = await this.lookAtTable();
+    const seen = await this.lookAtTables();
     if (!await this.fold() || !await this.park(name, seen)) return false;
     this.say(`Looking at the books in the ${name} rack…`);
     const { stages } = await this.requestPlan({ scan: name, others: this.othersThan(null, seen) });

@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .cell import CELL, GRIP, LENGTH, HEIGHT, PARKING, RACKS, TABLE_BOX, THICKNESS, TRAY_BOX, Box, book_box, pile_below, to_base
+from .cell import CELL, GRIP, LENGTH, HEIGHT, MAIN_TABLE, PARKING, RACKS, TABLE_BOXES, THICKNESS, TRAY_BOX, Box, book_box, parking_for, pile_below, table_at, to_base
 from .drive import drive, robot_at
 from .floor import obstacle
 from .kinematics import Robot, rotation, translation
@@ -120,11 +120,11 @@ class Planner:
     clearance = CLEARANCE
     touched = None  # the book the empty gripper takes or has just let go: it may touch it but not run into it
 
-    def __init__(self, robot=None, obstacles=(), base=PARKING["table"]):
+    def __init__(self, robot=None, obstacles=(), base=PARKING[MAIN_TABLE]):
         self.robot = robot or Robot(CELL["robot"]["height"], CELL["gripper"]["open"])
         self.base, self.obstacles = base, obstacles
         near = lambda position: math.dist(position[:2], base[:2]) < NEARBY
-        self.table = TABLE_BOX.seen_from(base)
+        self.table = TABLE_BOXES[table_at(base)].seen_from(base)  # it never stands between two
         racks = [rack for rack in RACKS if near(rack.origin)]
         self.boards = [rack.boards.seen_from(base) for rack in racks]
         self.blocks = [rack.block.seen_from(base) for rack in racks]
@@ -473,12 +473,12 @@ class Planner:
                 raise PlanningError("The robot only turns books between lying and standing.", "put")
             covers = [take.flat or put.flat] if (take.flat or put.flat) != "any" else ["front", "back"]
             options = [(cup_holds(cover, take.thickness), replace(put, flat=put.flat and cover)) for cover in covers]
-        if not parked(self.base, PARKING[(put if take.tray else take).rack or "table"]):
+        if not parked(self.base, PARKING[parking_for(put if take.tray else take)]):
             what, target = ("is to go", "put") if take.tray else ("is", "take")
             raise PlanningError(f"The robot is not parked where the book {what}.", target)
 
-        stays = take.tray or put.tray or take.rack == put.rack
-        there = self if stays else self.at(PARKING[put.rack or "table"])
+        stays = take.tray or put.tray or parking_for(take) == parking_for(put)
+        there = self if stays else self.at(PARKING[parking_for(put)])
         away = self._start(joints)
         start = away[-1]
         take = take.seen_from(self.base)

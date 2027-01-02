@@ -8,17 +8,26 @@ const count = (books) => `${books} ${books === 1 ? 'book' : 'books'}`;
 export class Team {
   /** `say(text, bad)` shows how a job ended, `tell(text)` what there is to say about a request. */
   constructor(sim, cell, cameras, colors, { say, tell }) {
-    Object.assign(this, { sim, cell, say, tell });
+    Object.assign(this, { sim, cell, tell });
+    this.said = '';             // how the last job ended
+    this.say = (text, bad) => {
+      this.said = text;
+      say(text, bad);
+    };
     // The list of what is in the racks: slot index -> book id. It starts with a complete one and is kept up
     // to date with what the cameras on the grippers see.
     this.shelved = new Map(sim.inventory);
+    this.lastTable = new Map(); // book id -> the table where it was last seen
     this.reserved = new Map();  // slot index -> the robot that is taking a book there
     this.places = new Map();    // parking place -> the robot that is there or on its way there
     this.driving = null;        // the robot that may drive
     this.job = { stopped: false };
     this.busy = false;
+    this.changes = [];          // what somebody wants to do by hand once the robots have stopped
+    this.queue = [];            // jobs to do after this one: { name, work }
     this.rack = '';             // where books go, '' for any rack
-    this.isPiling = true;       // whether books are left on the table in piles
+    this.table = '';            // where they are brought, '' for any table
+    this.isPiling = true;       // whether books are left on the tables in piles
     this.thicknessOf = (id) => this.bookOf(id).thickness;  // the robots know every book's size
     this.workers = sim.machines.map((machine, i) => new Worker(this, machine, cameras[i], colors[i]));
     this.selected = this.workers[0];  // does what one robot is enough for
@@ -36,8 +45,14 @@ export class Team {
 
   isStored(id) { return this.slotWith(id) !== undefined || this.carrierOf(id) !== undefined; }
 
-  /** Where a book is: the name of a rack, "table" or "tray". */
-  rackOf(id) { return this.cell.slots[this.slotWith(id)]?.rack ?? (this.carrierOf(id) ? 'tray' : 'table'); }
+  /** What the cameras above the tables saw last. */
+  seenOnTables() { return this.workers[0].onTables(); }
+
+  /** Where a book is: the name of a rack or a table, or "tray". Without a better idea it is on the main table. */
+  rackOf(id) {
+    return this.cell.slots[this.slotWith(id)]?.rack
+      ?? (this.carrierOf(id) ? 'tray' : this.seenOnTables().find((d) => d.id === id)?.table ?? this.lastTable.get(id) ?? this.cell.tables[0].name);
+  }
 
   /** Takes a book off all lists. */
   forget(id) {
@@ -52,7 +67,9 @@ export class Team {
     for (const worker of this.workers) worker.reset();
   }
 
+  /** Ends the job, and drops those that wait. */
   stop() {
+    this.queue = [];
     this.job.stopped = true;
     for (const { machine } of this.workers) machine.stop();
   }
@@ -62,14 +79,42 @@ export class Team {
 
   // --- jobs -------------------------------------------------------------------------
 
-  /** Does `work`, which resolves to what to say at the end. */
-  async run(work) {
-    if (this.busy) return;
+  /** Lets somebody `change` something by hand that the robots must not be working with. If they are, that stops them first. */
+  byHand(change) {
+    if (!this.busy) return change();
+    this.changes.push(change);
+    if (!this.job.stopped) this.stop();
+  }
+
+  /** Does `work`, which resolves to what to say at the end. If the robots are busy, it waits for its turn under `name`. */
+  async run(work, name = 'a job') {
+    if (this.busy) {
+      this.queue.push({ name, work });
+      return;
+    }
+    this.said = '';
+    return this.start(work);
+  }
+
+  async start(work) {
+    const went = await this.carryOut(work);
+    for (const change of this.changes.splice(0)) change();
+    const next = this.queue.shift();
+    if (!next) return;
+    if (went) return this.start(next.work);
+    const dropped = [next, ...this.queue].map((job) => job.name).join(', ');
+    this.queue = [];
+    this.say(`${this.said} Not started because of that: ${dropped}.`, true);
+  }
+
+  /** Does `work` now. Resolves to whether others can follow: it went well, or those were asked for after Stop. */
+  async carryOut(work) {
     const holder = this.workers.find(({ machine }) => machine.held);
     if (holder) {
       this.select(holder);  // the button for its gripper works for the chosen one
       const name = this.workers.length > 1 ? `The gripper of robot ${holder.number}` : 'The gripper';
-      return this.say(`${name} is already holding a book. Make it let go first.`, true);
+      this.say(`${name} is already holding a book. Make it let go first.`, true);
+      return false;
     }
     const job = this.job = { stopped: false };
     const began = this.sim.time;
@@ -90,8 +135,10 @@ export class Team {
       const seconds = Math.round(this.sim.time - began);
       const took = this.moved ? ` It took ${seconds < 60 ? '' : `${Math.floor(seconds / 60)} min `}${seconds % 60} s.` : '';
       this.say(job.stopped ? 'Stopped.' : result + took);
+      return true;
     } catch (e) {
       this.say(e.message, true);
+      return job.stopped;
     } finally {
       this.busy = false;
       this.moved = 0;
@@ -139,26 +186,28 @@ export class Team {
   /** The robot to do something with one book: the one that has it or is where it is, else the selected one. */
   nearest(id) { return this.carrierOf(id) ?? this.workers.find(({ place }) => place === this.rackOf(id)) ?? this.selected; }
 
-  /** Takes one book to the racks, or from there to the table. */
-  async moveOne(id) {
+  /** Takes one book `to` the "racks", the name of a table, or "table" for any of them. */
+  async moveOne(id, to, rack = this.rack) {
+    // It may have got there since somebody asked for this.
+    if (to === 'racks' && this.slotWith(id) !== undefined) return `${this.nameOf(id)} is in the racks already.`;
     let where;
     await this.together(async (worker) => {
-      where = await worker.move(id, this.slotWith(id) === undefined ? 'racks' : 'table');
+      where = await worker.move(id, to, { rack });
     }, [this.nearest(id)]);
     this.moved = 1;
-    return `Done. ${this.nameOf(id)} is now ${where === 'the table' ? 'on' : 'in'} the ${where?.replace('the ', '')}.`;
+    return `Done. ${this.nameOf(id)} is now ${this.cell.isTable(where) ? 'on' : 'in'} the ${where}.`;
   }
 
-  /** Sends the selected robot to a parking place. */
-  drive(name) {
+  /** Sends a robot to a parking place. */
+  drive(name, robot = this.selected) {
     return this.together(async (worker) => {
-      const seen = await worker.lookAtTable();
+      const seen = await worker.lookAtTables();
       if (await worker.fold()) await worker.park(name, seen);
-    }, [this.selected]);
+    }, [robot]);
   }
 
   /**
-   * Takes the books `ids` `to` the "racks" or the "table". Each robot takes its share: as many as fit ride on its tray, and one
+   * Takes the books `ids` `to` the "racks", the name of a table, or "table" for any of them. Each robot takes its share: as many as fit ride on its tray, and one
    * more stays in the gripper. Resolves to how many they moved, or null if stopped.
    * Books the arm cannot move, or that the camera does not see, are skipped and reported at the end.
    */
@@ -185,7 +234,7 @@ export class Team {
           share = Math.ceil(open.length / active.size);
         }
         const promised = [...claims].filter(([id, other]) => other !== worker && left.has(id)).length;  // places the other robot needs
-        const fits = worker.freeTray().length && (to === 'table' || worker.freeSlots(rack).length > aboard.length + promised);
+        const fits = worker.freeTray().length && (to !== 'racks' || worker.freeSlots(rack).length > aboard.length + promised);
         const load = loading && waiting.length && fits && open.length - aboard.length > 1 && aboard.length < share - 1;
         const id = loading && waiting.length ? waiting[0] : aboard[0];
         if (id === undefined) {
@@ -230,19 +279,20 @@ export class Team {
     return moved;
   }
 
-  /** Takes every book on the table and on the trays to the racks. */
-  async fillRacks() {
-    await (this.workers.find(({ place }) => place === 'table') ?? this.workers[0]).survey();
-    const moved = await this.moveAll(this.sim.books.map(({ id }) => id).filter((id) => this.slotWith(id) === undefined), 'racks');
+  /** Takes every book on the tables and on the trays to the racks. */
+  async fillRacks(rack = this.rack) {
+    await (this.workers.find(({ place }) => this.cell.isTable(place)) ?? this.workers[0]).survey();
+    const moved = await this.moveAll(this.sim.books.map(({ id }) => id).filter((id) => this.slotWith(id) === undefined), 'racks', rack);
     const full = this.shelved.size === this.cell.slots.length ? ' The racks are full.' : '';
-    return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on the table.${full}`;
+    return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on a table.${full}`;
   }
 
   /** Fetches a few books from anywhere in the racks. */
-  async fetchBooks() {
+  async fetchBooks(table = this.table) {
     const left = [...this.shelved.values()], ids = [];
     while (ids.length < FETCH && left.length) ids.push(...left.splice(Math.floor(Math.random() * left.length), 1));
-    return `Done. Moved ${count(await this.moveAll(ids, 'table'))} to the table.`;
+    const moved = await this.moveAll(ids, table || 'table');
+    return `Done. Moved ${count(moved)} to the ${table || 'tables'}.`;
   }
 
   /** Has the robots look at the shelves of the racks `names`. Resolves to what they found, in words, or to null if stopped. */
@@ -257,7 +307,7 @@ export class Team {
       }
     }, this.workers.slice(0, names.length));
     if (this.job.stopped) return null;
-    const onTable = new Set(this.selected.cameras.table.detections.map((d) => d.id));
+    const onTable = new Set(this.seenOnTables().map((d) => d.id));
     const list = (ids) => (ids.length > 6 ? `${ids.length} books` : ids.map((id) => this.nameOf(id)).join(', '));
     const moved = [...this.shelved].filter(([slot, id]) => before.get(id) !== slot).map(([, id]) => id);
     const gone = [...before.keys()].filter((id) => !this.isStored(id) && !onTable.has(id));
@@ -314,6 +364,7 @@ export class Team {
 
   /** Has the server turn a request in plain words into actions, and carries them out. */
   async fulfil(text) {
+    this.tell('');
     for (const worker of this.workers) worker.say('Thinking…');
     await this.workers[0].survey();
     const { actions, reply } = await post('/api/ask', {
@@ -322,12 +373,13 @@ export class Team {
     let moved = 0, said = '';
     for (const { do: what, books, to, by } of actions) {
       if (this.job.stopped) return null;
-      if (what === 'drive') await this.drive(to);
+      if (what === 'drive') await this.drive(to === 'table' ? this.cell.tables[0].name : to);
       else if (what === 'check') said = await this.takeStock(to === 'racks' ? this.rackNames : [to]);
       else if (what === 'sort') said = await this.sortBooks(to === 'racks' ? '' : to, by);
       else {
-        const elsewhere = books.filter((id) => (to === 'racks' ? ['table', 'tray'].includes(this.rackOf(id)) : this.rackOf(id) !== to));
-        moved += await this.moveAll(elsewhere, to === 'table' ? to : 'racks', to === 'racks' ? '' : to);
+        const toTable = to === 'table' || this.cell.isTable(to);
+        const isThere = (at) => (to === 'table' ? this.cell.isTable(at) : to === 'racks' ? this.rackNames.includes(at) : at === to);
+        moved += await this.moveAll(books.filter((id) => !isThere(this.rackOf(id))), toTable ? to : 'racks', toTable || to === 'racks' ? '' : to);
       }
     }
     if (said) return said;

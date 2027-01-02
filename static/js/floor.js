@@ -8,7 +8,7 @@ const PERSON = { radius: 0.17, speed: 0.6, patience: 2 };  // m, m/s, s
 const ROBOT_ROOM = 0.8;    // m from the middle of the robot at which a person stops
 const MOST_BOXES = 6;
 // Where somebody walks: points on the floor, and from which to which.
-const WALK = [[-2.4, 1.0], [-1.3, 0.45], [-1.3, -0.45], [-2.4, -1.0], [0.4, -1.4], [0.4, 1.4]];
+const WALK = [[-2.4, 1.0], [-1.3, 0.45], [-1.3, -0.45], [-2.4, -1.0], [0.4, -1.4], [0.1, 1.05]];
 const PATHS = [[1], [0, 2, 5], [1, 3, 4], [2], [2], [1]];
 const any = (list) => list[Math.floor(Math.random() * list.length)];
 
@@ -17,7 +17,7 @@ export class Floor {
     Object.assign(this, { robots, cell, things: [], time: 0 });
     this.scans = new Map();          // robot -> { time, points } of its latest scan
     this.group = new THREE.Group();  // the models of the things
-    /** What the scanner can see of the racks and of the table's legs, as line pieces [x, y, dx, dy]. */
+    /** What the scanner can see of the racks and of the tables' legs, as line pieces [x, y, dx, dy]. */
     this.walls = cell.realSides.flatMap((side) => {
       const frame = standRack(new THREE.Object3D(), side);
       return cell.rackBoxes.filter(({ size, centre }) => Math.abs(centre[2] - SCAN.height) < size[2] / 2).flatMap(({ size, centre }) => {
@@ -26,7 +26,12 @@ export class Floor {
       });
     });
     const { x: [x0, x1], y: [y0, y1] } = cell.table;
-    for (const x of [x0 + 0.04, x1 - 0.04]) for (const y of [y0 + 0.04, y1 - 0.04]) this.walls.push(...outline(x, y, 0, [0.02, 0.02]));
+    for (const x of [x0 + 0.04, x1 - 0.04]) for (const y of [y0 + 0.04, y1 - 0.04]) {
+      for (const table of cell.tables) {
+        const leg = cell.fromTable(table, { x, y, turn: 0 });
+        this.walls.push(...outline(leg.x, leg.y, leg.turn, [0.02, 0.02]));
+      }
+    }
   }
 
   add(thing) {

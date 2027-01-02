@@ -4,18 +4,18 @@ Plain requests are understood by the rules here. They only accept a sentence of 
 Anything else goes to Claude, if the anthropic package is installed and has credentials, else it is refused.
 
 An action is {"do": "move", "books": [numbers], "to": place}, {"do": "drive", "to": place}, {"do": "check", "to": place},
-which takes stock, or {"do": "sort", "to": place, "by": "title" or "color"}. A place is "table" or the name of a rack,
+which takes stock, or {"do": "sort", "to": place, "by": "title" or "color"}. A place is "table" for any of them, or the name of a table or a rack,
 for "move" also "racks": any of them, and for "check" and "sort" all of them.
 """
 import logging
 import re
 
-from .cell import RACKS
+from .cell import RACKS, TABLES
 
 log = logging.getLogger("ask")
 
 RACK_NAMES = [rack.name for rack in RACKS]
-MOST_ON_TABLE = 10  # books that one request may bring. There is hardly room for more
+MOST_ON_TABLE = 10  # books that one request may bring to one table. There is hardly room for more
 EXAMPLES = 'Try "bring me the chess book", "put the physics books in the left rack" or "clear the table".'
 MODEL = "claude-opus-5-6"
 MODEL_TIMEOUT = 30  # s
@@ -24,6 +24,7 @@ NUMERALS = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii
 COUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 SHELF = r"(?:bookcases?|bookshel(?:f|ves)|book shel(?:f|ves)|racks?|shel(?:f|ves))"
 RACK = "|".join(map(re.escape, RACK_NAMES))
+TABLE = "(?:(?:" + "|".join(name.removesuffix("table") for name in TABLES) + ")?table)"
 FETCH = r"(?:bring|fetch|get|give|hand|grab|find|show|want|need|like|have|take out|pick)"
 SORT = r"(?:sort|arrange|organi[sz]e|reorder|order)"
 STORE = r"(?:put away|put back|tidy up|tidy|clean up|clear|store|return|shelve|fill)"
@@ -34,6 +35,11 @@ FILLER = set("""a an the my your our me us i we you he she of for and then now p
 
 class NotUnderstood(Exception):
     """The message is shown to the user."""
+
+
+def is_on(place, wanted):
+    """Whether the place where a book is, is the one that somebody means. "table" means any of them."""
+    return place == wanted or wanted == "table" and place in TABLES
 
 
 class Wish:
@@ -74,7 +80,7 @@ def _read(part, books, before):
     if unclear:
         raise NotUnderstood(f"Which one? The racks are called {', '.join(RACK_NAMES)}.")
     wish = Wish(" ".join(re.sub(r"[^\w\s-]", " ", part).split()))
-    drive = wish.take(rf"(?:drive|go|move|come)(?: back| over)? (?:to|in front of) (?:the )?(?:({RACK}) ?{SHELF}|(table))")
+    drive = wish.take(rf"(?:drive|go|move|come)(?: back| over)? (?:to|in front of) (?:the )?(?:({RACK}) ?{SHELF}|({TABLE}))")
     if drive:
         _nothing_left(wish)
         return {"do": "drive", "to": drive[1] or drive[2]}
@@ -95,10 +101,10 @@ def _read(part, books, before):
         return {"do": "check", "to": where and where[1] or "racks"}
 
     chosen = _books_named(wish, books)
-    source = wish.take(rf"(?:from|off|out of|on|in|that are on|that are in) (?:the )?(?:({RACK}) ?{SHELF}|(table))(?=.*\b(?:to|in|into|on|onto)\b)") \
-        or wish.take(rf"(?:from|off|out of) (?:the )?(?:({RACK}) ?{SHELF}|(table)|{SHELF})")
-    target = wish.take(rf"(?:back )?(?:to|in|into|on|onto|at) (?:the |my |any |a )?(?:({RACK})(?: ?{SHELF})?|(table)|(?:{SHELF}))")
-    storing, fetching = wish.take(rf"clear(?: off)? (?:the )?table|fill (?:up )?(?:the )?{SHELF}|{STORE}|away|back"), wish.take(FETCH)
+    source = wish.take(rf"(?:from|off|out of|on|in|that are on|that are in) (?:the )?(?:({RACK}) ?{SHELF}|({TABLE})s?)(?=.*\b(?:to|in|into|on|onto)\b)") \
+        or wish.take(rf"(?:from|off|out of) (?:the )?(?:({RACK}) ?{SHELF}|({TABLE})s?|{SHELF})")
+    target = wish.take(rf"(?:back )?(?:to|in|into|on|onto|at) (?:the |my |any |a )?(?:({RACK})(?: ?{SHELF})?|({TABLE})s?|(?:{SHELF}))")
+    storing, fetching = wish.take(rf"clear(?: off)? (?:both )?(?:the )?({TABLE})s?|fill (?:up )?(?:the )?{SHELF}|{STORE}|away|back"), wish.take(FETCH)
     if target:
         to = target[1] or target[2] or "racks"
     elif storing:
@@ -113,9 +119,9 @@ def _read(part, books, before):
         earlier = next((action["books"] for action in reversed(before) if action["do"] == "move"), None)
         if again and earlier:
             return {"do": "move", "books": earlier, "to": to}
-        chosen = _books_described(wish, books, source, to, bool(storing))
+        chosen = _books_described(wish, books, source and source.lastindex and source[source.lastindex] or storing and storing[1], to, bool(storing))
     elif source and source.lastindex:
-        chosen = [book for book in chosen if book["place"] == source[source.lastindex]]
+        chosen = [book for book in chosen if is_on(book["place"], source[source.lastindex])]
     _nothing_left(wish)
     if not chosen:
         raise NotUnderstood("There is no such book there.")
@@ -155,17 +161,16 @@ def _books_named(wish, books):
     return list(unique.values()) or None
 
 
-def _books_described(wish, books, source, to, storing):
+def _books_described(wish, books, place, to, storing):
     """The books asked for by colour, number and where they are now."""
     color = next((name for name in sorted({book["color"] for book in books}, key=len, reverse=True) if wish.take(re.escape(name))), None)
     count = wish.take(rf"(\d+)|({'|'.join(COUNTS)})")
     every = wish.take(r"everything|all|every|rest")
-    place = source and source.lastindex and source[source.lastindex]
     if not place and storing and not color:
         place = "table"  # what is to be put away
     chosen = [book for book in books if (not color or book["color"] == color) and (
-        book["place"] == place or storing and place == "table" and book["place"] == "tray" if place
-        else to == "racks" and book["place"] in ("table", "tray") or to != "racks" and book["place"] != to)]
+        is_on(book["place"], place) or storing and place == "table" and book["place"] == "tray" if place
+        else to == "racks" and (is_on(book["place"], "table") or book["place"] == "tray") or to != "racks" and not is_on(book["place"], to))]
     if count:
         number = int(count[1]) if count[1] else COUNTS[count[2]]
         if number > len(chosen):
@@ -189,12 +194,13 @@ def check(actions, books):
     """Makes sure that the robot can be sent off with these actions. Raises NotUnderstood."""
     numbers = {book["id"] for book in books}
     for action in actions:
-        if action["do"] == "drive" and action["to"] in ("table", *RACK_NAMES) or action["do"] in ("check", "sort") and action["to"] in ("racks", *RACK_NAMES):
+        if action["do"] == "drive" and action["to"] in ("table", *TABLES, *RACK_NAMES) or action["do"] in ("check", "sort") and action["to"] in ("racks", *RACK_NAMES):
             continue
-        if action["do"] != "move" or action["to"] not in ("table", "racks", *RACK_NAMES) or not action["books"] or not numbers.issuperset(action["books"]):
+        if action["do"] != "move" or action["to"] not in ("table", "racks", *TABLES, *RACK_NAMES) or not action["books"] or not numbers.issuperset(action["books"]):
             raise NotUnderstood(f"That is not something the robot can do. {EXAMPLES}")
-        if action["to"] == "table" and len(action["books"]) > MOST_ON_TABLE:
-            raise NotUnderstood(f"That would be {len(action['books'])} books. The table has room for about {MOST_ON_TABLE}.")
+        most = {"table": MOST_ON_TABLE * len(TABLES)}.get(action["to"], MOST_ON_TABLE)
+        if is_on(action["to"], "table") and len(action["books"]) > most:
+            raise NotUnderstood(f"That would be {len(action['books'])} books. There is room for about {most}.")
     return actions
 
 
@@ -203,7 +209,7 @@ def describe(actions, books):
     titles = {book["id"]: book["title"] for book in books}
     parts = []
     for action in actions:
-        to = {"table": "the table", "racks": "the racks"}.get(action["to"], f"the {action['to']} rack")
+        to = f"the {action['to']}" + ("" if is_on(action["to"], "table") or action["to"] == "racks" else " rack")
         if action["do"] != "move":
             what = {"drive": "driving to", "check": "taking stock of", "sort": "sorting"}[action["do"]]
             parts.append(f"{what} {to}" + {"title": " by title", "color": " by colour"}.get(action.get("by"), ""))
@@ -217,18 +223,18 @@ def describe(actions, books):
 
 # --- Claude ---------------------------------------------------------------------------
 
-SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot can move books between a table and \
+SYSTEM = f"""You turn requests to a book-carrying robot into actions. The robot can move books between the tables ({", ".join(TABLES)}) and \
 the racks ({", ".join(RACK_NAMES)}), drive to one of these places, take stock, and sort the racks.
 
-- "move" takes books, given by their ids from the list, to "table", to one of the racks, or to "racks" when any rack will do. \
-Bringing a book to somebody means taking it to the table.
+- "move" takes books, given by their ids from the list, to one of the tables or racks, to "table" when any table will do, or to "racks" when any rack will do. \
+Bringing a book to somebody means taking it to "table".
 - "drive" only sends the robot somewhere. Its books are empty.
 - "check" takes stock: the robot looks at every shelf of one rack, or of all with "racks", to learn which book is where. Its books are empty.
 - "sort" puts the books of one rack, or of all with "racks", in order `by` "title" or "color". Its books are empty. It takes long.
 - `by` is null except for "sort".
 - The place "tray" in the list means that the robot has the book with it.
 - Titles are subjects. A title with a numeral is a further volume on the same subject.
-- Choose books from the list yourself when the request leaves that open, and then few. The table has room for about {MOST_ON_TABLE}.
+- Choose books from the list yourself when the request leaves that open, and then few. A table has room for about {MOST_ON_TABLE}.
 - `reply` is one short sentence to the user on what the robot will do, and why if you chose the books.
 - If the request is not something the robot can do, leave `actions` empty and say so in `reply`.
 
@@ -257,7 +263,7 @@ async def ask_claude(client, text, books):
     class Action(BaseModel):
         do: Literal["move", "drive", "check", "sort"]
         books: list[int]
-        to: Literal["table", "racks", *RACK_NAMES]
+        to: Literal["table", "racks", *TABLES, *RACK_NAMES]
         by: Literal["title", "color"] | None
 
     class Answer(BaseModel):

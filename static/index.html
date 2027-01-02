@@ -20,8 +20,12 @@
     <button id="toggle-cameras" aria-expanded="true" aria-controls="cameras">Hide cameras</button>
     <div id="cameras">
       <figure>
-        <button title="Drag to move, click to hide or show" data-camera="table" aria-expanded="true" aria-controls="table-camera">Table</button>
-        <canvas id="table-camera" role="img" aria-label="Picture from above the table with the detected tags outlined"></canvas>
+        <button title="Drag to move, click to hide or show" data-camera="main table" aria-expanded="true" aria-controls="main-table-camera">Main table</button>
+        <canvas id="main-table-camera" role="img" aria-label="Picture from above the main table with the detected tags outlined"></canvas>
+      </figure>
+      <figure>
+        <button title="Drag to move, click to hide or show" data-camera="side table" aria-expanded="true" aria-controls="side-table-camera">Side table</button>
+        <canvas id="side-table-camera" role="img" aria-label="Picture from above the side table with the detected tags outlined"></canvas>
       </figure>
       <figure>
         <button title="Drag to move, click to hide or show" data-camera="wrist" aria-expanded="true" aria-controls="wrist-camera">Gripper</button>
@@ -29,13 +33,13 @@
       </figure>
       <figure>
         <button title="Drag to move, click to hide or show" data-camera="base" aria-expanded="true" aria-controls="base-camera">Base</button>
-        <canvas id="base-camera" role="img" aria-label="Picture from the base with the tags of the racks and the table outlined"></canvas>
+        <canvas id="base-camera" role="img" aria-label="Picture from the base with the tags of the racks and the tables outlined"></canvas>
       </figure>
     </div>
   </main>
   <aside>
     <h1>Book-shelving robot</h1>
-    <p class="hint">UR5e arms on wheeled bases carry books between piles on the table and eight bookcases around the room, two rows of them at the back, and find them by their ArUco tags. Their wheels slip, so they find their own place by the tags on the racks and the table. A suction cup stands books up and lays them down. The robots share the work, and drive around each other and what stands on the floor. Drag a book to move it on the table or onto a pile. Drag anywhere else to look around.</p>
+    <p class="hint">UR5e arms on wheeled bases carry books between piles on two tables and eight bookcases around the room, two rows of them at the back, and find them by their ArUco tags. Their wheels slip, so they find their own place by the tags on the racks and the tables. A suction cup stands books up and lays them down. The robots share the work, and drive around each other and what stands on the floor. Drag a book to move it on a table or onto a pile. Drag anywhere else to look around.</p>
 
     <label class="choice"><span>Robots</span>
       <select id="robot-count"><option value="2">two</option><option value="1">one</option></select>
@@ -48,7 +52,7 @@
       <button id="send">Ask</button>
     </form>
     <p id="said" role="status"></p>
-    <p class="hint">Also “put the physics books in the left rack”, “bring me two red books”, “sort the left rack by colour” or “clear the table”.</p>
+    <p class="hint">Also “put the physics books in the left rack”, “bring me two red books”, “sort the left rack by colour” or “clear the side table”.</p>
 
     <h2>Books</h2>
     <p class="hint" id="count"></p>
@@ -65,7 +69,10 @@
     <label class="choice"><span>Put books in</span>
       <select id="rack"><option value="">any rack</option></select>
     </label>
-    <label class="choice"><span>Leave books on the table</span>
+    <label class="choice"><span>Bring books to</span>
+      <select id="table"><option value="">any table</option></select>
+    </label>
+    <label class="choice"><span>Leave them there</span>
       <select id="table-mode"><option value="pile">in piles</option><option value="stand">standing</option></select>
     </label>
     <div class="row" id="moves">
@@ -74,9 +81,10 @@
     </div>
     <button id="stop" class="primary" hidden>Stop</button>
     <div id="status" role="status">Loading the robot…</div>
+    <p class="hint" id="queue" role="status"></p>
     <ol id="stages"></ol>
 
-    <h2>Real positions on the table</h2>
+    <h2>Real positions on the tables</h2>
     <div class="fields" id="fields">
       <span></span><span>x (cm)</span><span>y (cm)</span><span>turn (°)</span>
     </div>

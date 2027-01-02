@@ -5,13 +5,16 @@ import { standRack } from './cell.js';
 import { Floor } from './floor.js';
 import { Machine, SEATED, STEP } from './machine.js';
 
-// Where the books on the table lie at the start, those lower in a pile first: pile, how crooked, and which cover is up.
+// Where the books on the tables lie at the start, those lower in a pile first: pile (two on each table), how crooked, and which cover is up.
 const ON_TABLE = [
   { pile: 0, tilt: 0.05, flat: 'front' },
   { pile: 0, tilt: -0.08, flat: 'back' },
   { pile: 0, tilt: 0.1, flat: 'front' },
   { pile: 1, tilt: -0.05, flat: 'front' },
   { pile: 1, tilt: 0.1, flat: 'front' },
+  { pile: 2, tilt: -0.06, flat: 'back' },
+  { pile: 2, tilt: 0.07, flat: 'front' },
+  { pile: 3, tilt: 0.04, flat: 'front' },
 ];
 const SUBJECTS = [
   'Atlas', 'Robotics', 'Botany', 'Poems', 'Cooking', 'Physics', 'History', 'Music', 'Gardens', 'Chess',
@@ -23,7 +26,7 @@ export const COLORS = [
   ['dark red', 0x8c2f39], ['teal', 0x4f7d7a], ['gold', 0xa98528], ['violet', 0x5a4a78], ['olive', 0x6b7f3a],
 ];
 
-/** As many books as the racks can hold. The first of them start on the table. */
+/** As many books as the racks can hold. The first of them start on the tables. */
 const makeBooks = (count, { thicknesses }) => Array.from({ length: count }, (_, i) => {
   const volume = Math.floor(i / SUBJECTS.length);
   const [colorName, color] = COLORS[i % COLORS.length];
@@ -97,7 +100,10 @@ class Simulation {
     this.solids = [];                       // { box, toLocal } of what the arm must not be pushed into by hand
     this.addSolid([40, 40, 0.2], [0, 0, -0.1]);
     const { x: [x0, x1], y: [y0, y1], top } = cell.table;
-    this.addSolid([x1 - x0, y1 - y0, top], [(x0 + x1) / 2, (y0 + y1) / 2, top / 2]);
+    for (const { x, y, turn } of cell.tables) {
+      const frame = standRack(new THREE.Object3D(), { angle: turn * 180 / Math.PI, position: [x, y] });
+      this.addSolid([x1 - x0, y1 - y0, top], [(x0 + x1) / 2, (y0 + y1) / 2, top / 2], frame);
+    }
     for (const side of cell.realSides) {
       const frame = standRack(new THREE.Object3D(), side);
       for (const { size, centre } of cell.rackBoxes) this.addSolid(size, centre, frame);
@@ -126,7 +132,7 @@ class Simulation {
 
   reset() {
     for (const machine of this.machines) machine.reset();
-    // Every place in the racks has a book but for as many, anywhere, as lie on the table.
+    // Every place in the racks has a book but for as many, anywhere, as lie on the tables.
     const gaps = new Set();
     while (gaps.size < ON_TABLE.length) gaps.add(Math.floor(Math.random() * this.cell.slots.length));
     const filled = this.cell.realSlots.map((slot, i) => ({ slot, i })).filter(({ i }) => !gaps.has(i));
@@ -163,22 +169,24 @@ class Simulation {
   }
 
   /**
-   * Moves a book by hand on the table. It keeps standing or lying; a lying one goes on top of another
-   * that it is moved over. Books on a robot's tray or with others on top, and moves into another book, are refused.
+   * Moves a book by hand to a place on a table, the closest one. It keeps standing or lying; a lying one goes on top of another
+   * that it is moved over. Books in a gripper, on a robot's tray or with others on top, and moves into another book, are refused.
    */
   moveBook(book, { x, y, turn }) {
-    if (this.isCovered(book) || this.isRiding(book)) return;
+    if (this.isHeld(book) || this.isCovered(book) || this.isRiding(book)) return;
     const { table, book: { height }, piles } = this.cell;
     const { flat } = book;
-    const place = {
-      x: THREE.MathUtils.clamp(x, table.x[0] + EDGE, table.x[1] - EDGE),
-      y: THREE.MathUtils.clamp(y, table.y[0] + EDGE, table.y[1] - EDGE),
-      z: table.top + (flat ? book.thickness : height) / 2, turn, flat,
-    };
-    const inTheWay = (at) => this.books.filter((other) => {
+    const at = this.cell.tables.find(({ name }) => name === this.cell.tableAt({ x, y }));
+    const c = Math.cos(at.turn), s = Math.sin(at.turn), dx = x - at.x, dy = y - at.y;  // into the table's frame
+    const place = this.cell.fromTable(at, {
+      x: THREE.MathUtils.clamp(c * dx + s * dy, table.x[0] + EDGE, table.x[1] - EDGE),
+      y: THREE.MathUtils.clamp(c * dy - s * dx, table.y[0] + EDGE, table.y[1] - EDGE),
+      z: table.top + (flat ? book.thickness : height) / 2, turn: turn - at.turn, flat,
+    });
+    const inTheWay = (spot) => this.books.filter((other) => {
       const { position } = other.object;
       return other !== book && position.z > table.top && position.z < table.top + 0.3
-        && footprintsOverlap(this.cell.book, { ...at, thickness: book.thickness },
+        && footprintsOverlap(this.cell.book, { ...spot, thickness: book.thickness },
           { x: position.x, y: position.y, turn: other.turn, flat: other.flat, thickness: other.thickness });
     });
     const below = inTheWay(place);

@@ -30,13 +30,18 @@ async function main() {
   const sim = await createSimulation(robots, cell);
   await Promise.all(sim.books.map(async (book) => book.object.add(await makeBook(cell.book, book))));
   viewer.scene.add(
-    ...bases, makeTable(cell.table), ...sim.books.map((book) => book.object),
+    ...bases, ...cell.tables.map((at) => standRack(makeTable(cell.table), { angle: at.turn * DEGREES, position: [at.x, at.y] })), ...sim.books.map((book) => book.object),
     ...cell.realSides.map((side) => standRack(makeRack(cell), side)));
-  const marked = [{ angle: 0, position: [cell.table.x[0], 0] }, ...cell.realSides];
-  viewer.scene.add(...await Promise.all(marked.map(async (side, i) => standRack(await makeLandmarks(cell.landmarks, i), side))));
+  // The main table has the first tags, then come the racks, then the other tables.
+  const [first, ...more] = cell.tables.map((at) => {
+    const { x, y } = cell.fromTable(at, { x: cell.table.x[0], y: 0, turn: 0 });
+    return { angle: at.turn * DEGREES, position: [x, y], side: cell.landmarks.table };
+  });
+  const marked = [first, ...cell.realSides.map((side) => ({ ...side, side: cell.landmarks.rack })), ...more];
+  viewer.scene.add(...await Promise.all(marked.map(async (at, i) => standRack(await makeLandmarks(cell.landmarks, i, at.side), at))));
   viewer.scene.add(sim.floor.group);
   viewer.camera.layers.enable(DRAWN);
-  const cameras = await createCameras(viewer, robots, { table: $('table-camera'), wrist: $('wrist-camera'), base: $('base-camera') });
+  const cameras = await createCameras(viewer, robots, cell, { 'main table': $('main-table-camera'), 'side table': $('side-table-camera'), wrist: $('wrist-camera'), base: $('base-camera') });
   const team = new Team(sim, cell, cameras, PAINT.map(({ lines }) => lines), { say: setStatus, tell: (text) => { $('said').textContent = text; } });
   const drawings = robots.map((robot, i) => {
     const laser = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xff3b30, size: 0.035 }));  // what its scanner sees
@@ -53,9 +58,6 @@ async function main() {
   });
   Object.assign(window, { sim, team });  // handy in the browser console
   const nameOf = ({ number }) => (ROBOTS > 1 ? `Robot ${number}` : 'The robot');
-  const isFree = () => !team.busy && (team.selected.isHome() || setStatus('Fold the arm first, with Go home.', true));
-  /** A handler that has the robots do something, unless they are busy. */
-  const job = (work) => () => team.run(work);
 
   // --- which robot ------------------------------------------------------------------
   // One is selected. Its cameras, its plan and its joints are shown, and it does what one robot is enough for.
@@ -91,7 +93,7 @@ async function main() {
       Object.assign(input, { type: 'number', step: i === 2 ? 5 : 1 });
       input.setAttribute('aria-label', `${book.name} ${what}`);
       input.addEventListener('change', () => {
-        if (team.busy || sim.isHeld(book)) return;
+        if (sim.isHeld(book)) return;
         const [x, y, turn] = inputs.map((field) => field.valueAsNumber || 0);
         sim.moveBook(book, { x: x / 100, y: y / 100, turn: turn / DEGREES });
       });
@@ -115,7 +117,6 @@ async function main() {
       ((event.clientX - box.left) / box.width) * 2 - 1, 1 - ((event.clientY - box.top) / box.height) * 2), viewer.camera);
   }
   function pointedBook() {
-    if (team.busy) return null;
     const hit = raycaster.intersectObjects([...bases, ...sim.books.map((book) => book.object)])[0]?.object;
     const book = sim.books.find(({ object }) => object === hit?.parent?.parent);
     return book && !sim.isHeld(book) && !sim.isRiding(book) && !sim.isCovered(book) ? book : null;
@@ -145,7 +146,7 @@ async function main() {
     viewer.canvas.style.cursor = 'grabbing';
     const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3());
     if (point && drag.thing) sim.floor.place(drag.thing, point.x + drag.dx, point.y + drag.dy);
-    else if (point && !team.busy) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
+    else if (point) sim.moveBook(drag.book, { x: point.x + drag.dx, y: point.y + drag.dy, turn: drag.turn });
   });
   for (const type of ['pointerup', 'pointercancel']) {
     viewer.canvas.addEventListener(type, () => {
@@ -165,67 +166,84 @@ async function main() {
     slider.min = Math.ceil(lower * DEGREES);
     slider.max = Math.floor(upper * DEGREES);
     slider.addEventListener('input', () => {
-      if (team.busy) return;
-      if (team.selected.machine.jog(i, slider.value / DEGREES)) setStatus('Moving the arm by hand.');
-      else setStatus('That would push the arm into something.', true);
+      const { machine } = team.selected, angle = slider.value / DEGREES;
+      team.byHand(() => {
+        if (machine.jog(i, angle)) setStatus('Moving the arm by hand.');
+        else setStatus('That would push the arm into something.', true);
+      });
     });
     $('joints').append(row);
     return { slider, output };
   });
   $('gripper').addEventListener('click', () => {
-    const { machine } = team.selected;
-    if (machine.held && machine.sucking) machine.setSuction(false);
-    else machine.setGripper(!machine.gripperClosed);
+    const { machine } = team.selected, closed = machine.gripperClosed, letsGo = machine.held && machine.sucking;
+    team.byHand(() => (letsGo ? machine.setSuction(false) : machine.setGripper(!closed)));
   });
-  $('reset').addEventListener('click', () => {
+  $('reset').addEventListener('click', () => team.byHand(() => {
     team.reset();
     setStatus('Ready.');
-  });
+  }));
 
   // --- what the robots can do -------------------------------------------------------
+  // While they are at work, a job waits until those before it are done. It keeps what was chosen when it was asked for.
 
   for (const { name } of cell.rack.sides) for (const id of ['rack', 'sort-rack']) $(id).append(new Option(`${name} rack`, name));
-  for (const id of ['rack', 'table-mode']) {
-    $(id).addEventListener('change', () => Object.assign(team, { rack: $('rack').value, isPiling: $('table-mode').value === 'pile' }));
-  }
-  Object.assign(team, { rack: $('rack').value, isPiling: $('table-mode').value === 'pile' });  // browsers may keep a choice over a reload
-  $('to-racks').addEventListener('click', job(() => team.fillRacks()));
-  $('to-table').addEventListener('click', job(() => team.fetchBooks()));
-  $('stock').addEventListener('click', job(() => team.takeStock()));
-  $('sort').addEventListener('click', job(() => team.sortBooks($('sort-rack').value, $('sort-by').value)));
-  $('mix').addEventListener('click', () => {
-    if (team.busy || !team.workers.every((worker) => worker.isHome())) return setStatus('Fold the arm first, with Go home.', true);
-    const moved = sim.mixUp();
-    setStatus(`Somebody moved ${moved} ${moved === 1 ? 'book' : 'books'} in the racks. The ${ROBOTS > 1 ? 'robots do' : 'robot does'} not know that yet.`);
+  for (const { name } of cell.tables) $('table').append(new Option(name, name));
+  const choose = () => Object.assign(team, { rack: $('rack').value, table: $('table').value, isPiling: $('table-mode').value === 'pile' });
+  for (const id of ['rack', 'table', 'table-mode']) $(id).addEventListener('change', choose);
+  choose();  // browsers may keep a choice over a reload
+  $('to-racks').disabled = $('to-table').disabled = false;
+  $('to-racks').addEventListener('click', () => {
+    const { rack } = team;
+    team.run(() => team.fillRacks(rack), rack ? `fill the ${rack} rack` : 'fill the racks');
   });
+  $('to-table').addEventListener('click', () => {
+    const { table } = team;
+    team.run(() => team.fetchBooks(table), `bring 5 books${table && ` to the ${table}`}`);
+  });
+  $('stock').addEventListener('click', () => team.run(() => team.takeStock(), 'take stock'));
+  $('sort').addEventListener('click', () => {
+    const rack = $('sort-rack').value, by = $('sort-by').value;
+    team.run(() => team.sortBooks(rack, by), `sort ${rack ? `the ${rack} rack` : 'all racks'}`);
+  });
+  // Nobody reaches into a rack where an arm is at work, so this waits as well.
+  $('mix').addEventListener('click', () => team.run(async () => {
+    if (!team.workers.every((worker) => worker.isHome())) throw new Error('Fold the arm first, with Go home.');
+    const moved = sim.mixUp();
+    return `Somebody moved ${moved} ${moved === 1 ? 'book' : 'books'} in the racks. The ${ROBOTS > 1 ? 'robots do' : 'robot does'} not know that yet.`;
+  }, 'mix up books'));
   $('ask').addEventListener('submit', (event) => {
     event.preventDefault();
     const text = $('wish').value.trim();
-    if (!text || team.busy) return;
-    $('said').textContent = '';
-    team.run(() => team.fulfil(text));
+    if (text) team.run(() => team.fulfil(text), `“${text}”`);
   });
   $('stop').addEventListener('click', () => team.stop());
-  $('home').addEventListener('click', job(async () => {
-    await team.drive('table');
-    return 'Ready.';
-  }));
-  const driveButtons = cell.parking.map(({ name }) => {
+  const sendTo = (place, label) => {
+    const robot = team.selected;
+    team.run(async () => {
+      await team.drive(place, robot);
+      return `${nameOf(robot)} is at the ${label}.`;
+    }, `${nameOf(robot).replace('The', 'the')} to the ${label}`);
+  };
+  $('home').addEventListener('click', () => sendTo(cell.tables[0].name, cell.tables[0].name));
+  for (const { name } of cell.parking) {
     const button = document.createElement('button');
-    button.textContent = `${name[0].toUpperCase()}${name.slice(1)}${name === 'table' ? '' : ' rack'}`;
-    button.addEventListener('click', job(async () => {
-      await team.drive(name);
-      return `${nameOf(team.selected)} is at the ${button.textContent.toLowerCase()}.`;
-    }));
+    button.textContent = `${name[0].toUpperCase()}${name.slice(1)}${cell.isTable(name) ? '' : ' rack'}`;
+    button.addEventListener('click', () => sendTo(name, button.textContent.toLowerCase()));
     $('drives').append(button);
-    return button;
-  });
+  }
 
   $('push').addEventListener('click', () => {
-    if (!isFree()) return;
-    team.selected.machine.push();
-    setStatus(`Somebody pushed ${nameOf(team.selected).replace('The', 'the')}. It does not know that yet.`);
+    if (team.busy) pushes.add(team.selected);
+    else if (team.selected.isHome()) push(team.selected);
+    else setStatus('Fold the arm first, with Go home.', true);
   });
+  const pushes = new Set();  // robots that get a push once they drive. With its arm in a rack, one would break something
+  function push(worker) {
+    pushes.delete(worker);
+    worker.machine.push();
+    setStatus(`Somebody pushed ${nameOf(worker).replace('The', 'the')}. It does not know that yet.`);
+  }
 
   $('add-box').addEventListener('click', () => {
     if (!sim.floor.addBox()) setStatus('There is no room for another box. Drag one of them, or clear the floor.', true);
@@ -241,7 +259,10 @@ async function main() {
     row.innerHTML = '<div><strong></strong><small></small></div><button></button>';
     row.querySelector('strong').textContent = `${book.name} ${book.title}`;
     const button = row.querySelector('button');
-    button.addEventListener('click', job(() => team.moveOne(book.id)));
+    button.addEventListener('click', () => {
+      const to = team.slotWith(book.id) === undefined ? 'racks' : team.table || 'table', { rack } = team;
+      team.run(() => team.moveOne(book.id, to, rack), `${book.name} to the ${to}`);
+    });
     $('seen').append(row);
     return { book, row, button, detail: row.querySelector('small') };
   });
@@ -334,47 +355,50 @@ async function main() {
       ghost.position.set(x, y, 0);
       ghost.rotation.z = heading;
     });
-    const { selected, shelved, busy: locked } = team, { machine, landmark } = selected;
-    if (locked) setStatus(ROBOTS > 1 ? 'At work.' : selected.text);
+    const { selected, shelved, busy } = team, { machine, landmark } = selected;
+    if (busy) setStatus(team.job.stopped ? 'Stopping…' : ROBOTS > 1 ? 'At work.' : selected.text);
+    for (const worker of pushes) if (!busy || worker.isRolling()) push(worker);
+    // How the job before this one ended, and what comes after it.
+    const next = [busy && team.said && `Before this: ${team.said}`, team.queue.length && `Next: ${team.queue.map(({ name }) => name).join(', ')}.`]
+      .filter(Boolean).join(' ');
+    if ($('queue').textContent !== next) $('queue').textContent = next;
     for (const { worker, text } of robotRows) {
       const doing = worker.text || (worker.trayed.size ? `${count(worker.trayed.size)} on its tray.` : 'Ready.');
       if (text.textContent !== doing) text.textContent = doing;
     }
     showPlan(selected);
-    $('moves').hidden = locked;
-    $('stop').hidden = !locked;
-    for (const id of ['to-racks', 'to-table', 'gripper', 'home', 'reset', 'push', 'rack', 'table-mode', 'send', 'stock', 'mix', 'sort', 'sort-rack', 'sort-by', 'robot-count']) $(id).disabled = locked;
-    for (const button of driveButtons) button.disabled = locked;
+    $('stop').hidden = !busy;
     $('gripper').textContent = machine.held && machine.sucking ? 'Let go' : machine.gripperClosed ? 'Open gripper' : 'Close gripper';
     const [x, y, heading] = machine.belief;
-    const { shift, turn } = machine.error(landmark ?? 'table');
+    const { shift, turn } = machine.error(landmark ?? cell.tables[0].name);
     $('where').textContent = `${nameOf(selected)} thinks it is at x ${(x * 100).toFixed(1)}, y ${(y * 100).toFixed(1)} cm, turned ${Math.round(heading * DEGREES) + 0}°. `
-      + `Really that is off by ${(shift * 1000).toFixed(1)} mm and ${Math.abs(turn * DEGREES).toFixed(1)}°, measured from the ${landmark && landmark !== 'table' ? `${landmark} rack` : 'table'}.`;
+      + `Really that is off by ${(shift * 1000).toFixed(1)} mm and ${Math.abs(turn * DEGREES).toFixed(1)}°, measured from the ${landmark && !cell.isTable(landmark) ? `${landmark} rack` : landmark ?? cell.tables[0].name}.`;
     const where = new Map([...shelved].map(([slot, id]) => [id, slot]));
     $('count').textContent = `${shelved.size} of ${cell.slots.length} places in the racks are filled, says the ${ROBOTS > 1 ? "robots'" : "robot's"} list.`;
     const onTray = team.workers.reduce((sum, { trayed }) => sum + trayed.size, 0);
     if (onTray) $('count').textContent += ` ${count(onTray)} on ${onTray === selected.trayed.size ? 'its' : 'their'} tray${onTray === selected.trayed.size ? '' : 's'}.`;
     const wrong = [...shelved].filter(([slot, id]) => !sim.isIn(slot, id)).length;
     if (wrong) $('count').textContent += ` Really ${count(wrong)} ${wrong === 1 ? 'is' : 'are'} not where it says.`;
+    const onTables = team.seenOnTables();
     for (const { book, row, button, detail } of bookRows) {
       const carrier = team.carrierOf(book.id);
       const slot = where.get(book.id);
       row.style.order = slot === undefined ? 0 : 1;  // those on the table first
-      const found = selected.cameras.table.detections.find((d) => d.id === book.id);
-      button.disabled = locked || (!team.isStored(book.id) && !found?.on_table);
+      const found = onTables.find((d) => d.id === book.id);
+      button.disabled = !busy && !team.isStored(book.id) && !found?.on_table;
       const action = slot === undefined ? 'To rack' : 'To table';
       if (button.textContent !== action) {
         button.textContent = action;
         button.setAttribute('aria-label', `${book.name} ${action.toLowerCase()}`);
       }
-      let text = selected.cameras.table.error ?? 'not seen, maybe under another book';
+      let text = selected.tableCameras.find(({ error }) => error)?.error ?? 'not seen, maybe under another book';
       if (sim.isHeld(book)) text = 'in a gripper';
       else if (slot !== undefined) text = `${cell.slots[slot].rack} rack, shelf ${cell.slots[slot].shelf}, place ${cell.slots[slot].place}`;
       else if (carrier) text = `on the tray of ${nameOf(carrier).replace(/^./, (c) => c.toLowerCase())}`;
       else if (found && !found.on_table) text = 'seen, but not standing or on top of a pile';
       else if (found) {
         const error = Math.hypot(found.position[0] - book.object.position.x, found.position[1] - book.object.position.y) * 1000;
-        text = (found.flat ? found.on_pile ? 'on a pile, ' : 'lying, ' : 'standing, ') + `x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
+        text = (found.flat ? found.on_pile ? 'on a pile, ' : 'lying, ' : 'standing, ') + `${found.table}, x ${(found.position[0] * 100).toFixed(1)}, y ${(found.position[1] * 100).toFixed(1)} cm`
           + (book.atRest ? `, off by ${error.toFixed(1)} mm` : '');
       }
       if (detail.textContent !== text) detail.textContent = text;
@@ -385,14 +409,13 @@ async function main() {
       if (hidden) continue;
       const values = [book.object.position.x * 100, book.object.position.y * 100, book.turn * DEGREES];
       inputs.forEach((field, i) => {
-        field.disabled = locked || sim.isHeld(book) || sim.isCovered(book);
+        field.disabled = sim.isHeld(book) || sim.isCovered(book);
         const text = (Math.round(values[i] * 10) / 10 + 0).toString();
         if (document.activeElement !== field && field.value !== text) field.value = text;
       });
     }
     for (const [i, { slider, output }] of jointRows.entries()) {
       const joint = machine.robot.arm[i];
-      slider.disabled = locked;
       slider.value = joint.value * DEGREES;
       output.textContent = `${Math.round(joint.value * DEGREES) + 0}°`;
     }
@@ -402,8 +425,8 @@ async function main() {
   let sinceRefresh = 1;
   viewer.start((seconds) => {
     sim.update(seconds);
-    team.selected.cameras.table.update(seconds);
-    // The picture from above keeps the list of books up to date. The others are only to look at.
+    for (const camera of team.selected.tableCameras) camera.update(seconds);
+    // The pictures from above keep the list of books up to date. The others are only to look at.
     for (const name of ['wrist', 'base']) if (isShown(name)) team.selected.cameras[name].update(seconds);
     sinceRefresh += seconds;
     if (sinceRefresh < 0.1) return;

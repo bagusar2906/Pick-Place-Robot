@@ -4,14 +4,14 @@
 
 tags.json lists, by tag number, the 16 inner squares as a number, top left first. Set bits are white.
 Book n has tag n on its spine and top edge, 300 + n on the front cover and 600 + n on the back.
-From 901 on they are on the table and the racks.
+From 901 on they are on the tables and the racks.
 """
 import json
 from pathlib import Path
 
 import cv2
 
-COUNT = 920
+COUNT = 921
 dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_1000)
 patterns = []
 for tag in range(COUNT):

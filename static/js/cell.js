@@ -13,7 +13,7 @@ const RACK_SHIFT = 0.04, RACK_TURN = 2;  // m and degrees that a rack may stand 
 
 export async function loadCell() {
   const cell = await (await fetch('/static/assets/cell.json')).json();
-  const { rack, spots, table, book } = cell;
+  const { rack, spots, table, tables, book } = cell;
   const radians = THREE.MathUtils.degToRad;
 
   /** Places in the racks, in the server's order: { rack, shelf, place, x, y, z, turn }. Places count from the left. */
@@ -32,14 +32,30 @@ export async function loadCell() {
     { name, angle: angle + off(RACK_TURN), position: [x + off(RACK_SHIFT), y + off(RACK_SHIFT)] }));
   cell.realSlots = slotsOf(cell.realSides);
 
-  /** Places on the table, all facing the robot: the usual ones, then others for when those are taken. */
+  /** The tables, as the robot sees them from where it parks: { name, x, y, turn }. */
+  cell.tables = tables.map(({ name, angle, parking: [x, y] }) => ({ name, x, y, turn: radians(angle) }));
+  /** A place in the frame of a table, in the room. */
+  cell.fromTable = ({ x, y, turn }, place) => {
+    const c = Math.cos(turn), s = Math.sin(turn);
+    return { ...place, x: x + c * place.x - s * place.y, y: y + s * place.x + c * place.y, turn: place.turn + turn };
+  };
+  const everyTable = (places) => cell.tables.flatMap((at) => places.map((place) => ({ ...cell.fromTable(at, place), table: at.name })));
+  const middle = { x: (table.x[0] + table.x[1]) / 2, y: (table.y[0] + table.y[1]) / 2, turn: 0 };
+  /** The middles of the tables. */
+  cell.tableMiddles = everyTable([middle]);
+  /** The name of the table closest to a place. */
+  cell.tableAt = ({ x, y }) => cell.tableMiddles.reduce((a, b) => (Math.hypot(b.x - x, b.y - y) < Math.hypot(a.x - x, a.y - y) ? b : a)).table;
+  cell.isTable = (name) => cell.tables.some((at) => at.name === name);
+
+  /** Places on the tables, all facing the robot: the usual ones, then others for when those are taken. */
   const spot = (radius, angle) => (
     { x: radius * Math.cos(radians(angle)), y: radius * Math.sin(radians(angle)), z: table.top + book.height / 2, turn: radians(angle) });
-  cell.spots = spots.angles.map((angle) => spot(spots.radius, angle));
-  for (const radius of [0.76, 0.84, 0.68]) for (let angle = -32; angle <= 32; angle += 4) cell.spots.push(spot(radius, angle));
+  const onTable = spots.angles.map((angle) => spot(spots.radius, angle));
+  for (const radius of [0.76, 0.84, 0.68]) for (let angle = -32; angle <= 32; angle += 4) onTable.push(spot(radius, angle));
+  cell.spots = everyTable(onTable);
 
-  /** Where the robot stops to work: at the table and in front of each rack. */
-  cell.parking = [{ name: 'table', x: 0, y: 0, turn: 0 }, ...rack.sides.map(({ name, angle, position: [x, y] }) => {
+  /** Where the robot stops to work: at the tables and in front of each rack. */
+  cell.parking = [...cell.tables, ...rack.sides.map(({ name, angle, position: [x, y] }) => {
     const turn = radians(angle);
     return { name, x: x - Math.cos(turn) * rack.parking, y: y - Math.sin(turn) * rack.parking, turn };
   })];
@@ -66,7 +82,7 @@ export async function loadCell() {
   ];
 
   /** Where piles go. Books in them lie with the spine towards the robot. */
-  cell.pileSpots = cell.piles.angles.map((angle) => spot(cell.piles.radius, angle));
+  cell.pileSpots = everyTable(cell.piles.angles.map((angle) => spot(cell.piles.radius, angle)));
 
   /** Boxes the racks are made of, as { rack index, size, centre } in the rack's frame: x leads into it, z is up. */
   const { width, depth, side, back, thickness } = rack;
@@ -250,12 +266,12 @@ function labelGeometry(w, h, centre, right, up, [u0, v0, u1, v1] = [0, 0, 1, 1])
   return geometry.applyMatrix4(new THREE.Matrix4().makeBasis(x, y, x.clone().cross(y)).setPosition(...centre));
 }
 
-/** The two plates with tags by which the robot finds the table (index 0) or a rack (from 1), in that one's frame. */
-export async function makeLandmarks({ first_tag: first, face, height, rack, table }, index) {
+/** The two plates with tags by which the robot finds a table or a rack, in that one's frame. `index` counts both, `side` is how far they are from the middle. */
+export async function makeLandmarks({ first_tag: first, face, height }, index, side) {
   const plate = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
   const model = new THREE.Group();
   for (const k of [0, 1]) {
-    const y = (k ? -1 : 1) * (index ? rack : table);
+    const y = (k ? -1 : 1) * side;
     const canvas = new OffscreenCanvas(240, 240);
     await drawTag(canvas.getContext('2d'), first + 2 * index + k, 0, 0, 32);
     model.add(

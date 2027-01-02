@@ -1,6 +1,6 @@
 # Pick-Place-Robot
 
-Two UR5e robot arms on wheeled bases carry books between a table and eight wooden bookcases around a room, in an HTML page with a Python server.
+Two UR5e robot arms on wheeled bases carry books between two tables and eight wooden bookcases around a room, in an HTML page with a Python server.
 They find the books, and their own place in the room, by ArUco tags with simulated cameras.
 
 ## Run it
@@ -20,35 +20,38 @@ Tests: `pip install -r requirements-dev.txt`, then `python -m pytest`.
 
 ## The cell
 
-A robot drives on two wheels, so it turns on the spot and goes straight. There is a parking place at the table and one in front
+A robot drives on two wheels, so it turns on the spot and goes straight. There is a parking place at each table and one in front
 of each rack. It folds the arm before it drives, and the arm only works while the robot is parked.
 
-There are eight bookcases (racks), always two side by side: on the left, on the right, and in two rows at the back. Those further from the table are called "far":
+The main table is in front of where the first robot starts, the side table along the wall to its left.
+There are eight bookcases (racks), always two side by side: on the left, on the right, and in two rows at the back. Those further from the main table are called "far":
 left, far left, right, far right, back left, back right, far back left and far back right. To get to the second row, the robots have to drive around the first one
-into the aisle between them, 2.2 m wide. Each rack has five shelves with room for six books each, 240 places in all. At the start 235 are filled and the other
-five books lie on the table. Books are 30 to 45 mm thick. They stand in the racks with the spine out. The gaps between them
-are for the gripper's fingers. On the table books stand, or lie in piles of up to 22 cm.
+into the aisle between them, 2.2 m wide. Each rack has five shelves with room for six books each, 240 places in all. At the start 232 are filled. The other
+eight books lie on the tables, five on the main one and three on the side table. Books are 30 to 45 mm thick. They stand in the racks with the spine out. The gaps between them
+are for the gripper's fingers. On a table books stand, or lie in piles of up to 22 cm.
 
 The gripper (Robotiq 2F-85) holds a standing book by its covers, from the spine side. A book in a pile is too wide for it,
 so there is a suction cup on its side. That takes the top book by its cover and stands it up on the table,
 and then the fingers take it to the rack. On the way back it goes in reverse.
 
 - **Ask the robot** takes requests in plain words, see below.
-- **Fill the racks** puts away every book on the table. **Bring 5 books** fetches some from anywhere in the racks. The button beside a book moves just that one.
+- **Fill the racks** puts away every book on the tables. **Bring 5 books** fetches some from anywhere in the racks. The button beside a book moves just that one.
 - **Robots** sets whether there are two or one. This starts the scene afresh. Of two, the chosen one shows its cameras, plan and joints, and does what takes only one.
-- The **Drive to** buttons send the chosen robot to a parking place. **Go home** brings it back to the table.
+- The **Drive to** buttons send the chosen robot to a parking place. **Go home** brings it back to the main table.
 - **Push the robot** shoves it a little without it noticing. Then see how it finds its place again.
 - **Take stock** looks at every shelf and corrects the robot's list of books. **Mix up books** moves some without the robot knowing.
 - **Sort** puts the books of one rack, or of all, in order by title or colour.
 - Books go to the emptiest rack unless you choose one.
-- Books go back to the table in piles, or standing if you choose so.
+- Books are brought to any table unless you choose one. They are left there in piles, or standing if you choose so.
+- Everything on the page works while the robots do. A job waits for those before it, and the page lists what comes next. **Stop** drops them all, and so does a job that fails.
+  Moving the arm by hand, the gripper's button and **Reset scene** stop the robots first. A push comes when the robot drives with its arm folded.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
-- Drag a book to move it on the table, onto a pile, or out of a rack. Only the top book of a pile can move.
+- Drag a book to move it on a table, to the other one, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
 
 Sizes and places are in `static/assets/cell.json`, which the page and the server both read. Restart the server after a change.
 That file is the robot's map. To put a rack elsewhere, change its `position` (the middle of its front, x and y) and `angle` (the direction one faces when looking
-into it). Keep 0.6 m free around its parking place and the way there. Between the middles of two racks side by side leave 1 m, so that their tags do not hide each other. Racks can also be added or taken away: list the new name in `AROUND` in
+into it). Keep 0.6 m free around its parking place and the way there. Between the middles of two racks side by side leave 1 m, so that their tags do not hide each other. Tables are under `tables`: where the robot parks at each, and which way it faces there. Racks can also be added or taken away: list the new name in `AROUND` in
 `server/sort.py`, and run `tools/make_tags.py` with a higher `COUNT` if there are more than eight. Every place gets a book, up to 299 of them.
 `waiting` is where each robot goes to make room. Both places have to be 1.2 m from everything that a robot drives to.
 
@@ -65,13 +68,13 @@ They tell each other where they are and where they want to go (`static/js/team.j
 - Who has nothing to do and is in the way goes to its waiting place. If each wants to go where the other is, the second one does.
 - A robot reserves the place in the rack that it takes a book to.
 
-With two robots sorting everything takes a little more than half the time. Fetching books from the racks gains less and filling the racks from the table hardly
-anything, because there is only one table, and only one robot fits there.
+With two robots sorting everything takes a little more than half the time. At the tables each has one to itself, so they can load and unload at the same time:
+when any table will do, a robot takes the one where the other is not.
 
 ## Asking for books
 
 Type what you want, such as "bring me the chess book", "put the physics books in the left rack", "bring me two red books",
-"clear the table, then go to the far back left rack" or "get book 12". Books go by title, number or colour. "The chess book" is the first
+"clear the side table, then go to the far back left rack" or "get book 12". Books go by title, number or colour. "The chess book" is the first
 volume, "chess 2" the second and "the chess books" are all of them.
 
 The server understands such requests by itself (`server/ask.py`). It only acts if it knows every word. For freer ones, such as
@@ -125,7 +128,7 @@ It is not told. As with a real robot:
 - It starts up to 3 cm and 3° off its parking place.
 - Each rack really stands up to 4 cm and 2° from where the map has it, differently each time the page loads.
 
-There are two tags on the front of each rack and of the table. The robot stops 0.6 m before a parking place, looks for them with the
+There are two tags on the front of each rack and table. The robot stops 0.6 m before a parking place, looks for them with the
 camera on its base and works out where it stands relative to them. It corrects its course, drives in and looks again. If it is then
 more than 3 cm or 2.6° off, it backs out and tries again. The small rest is measured, and the arm's motion is planned from there.
 If it does not see the tags where it expects them, it turns around until it does. Tags further off than that it does not trust: there a pixel makes too much of a difference.
@@ -154,14 +157,15 @@ the gripper it waits until the way is free, or until **Stop**.
 
 Every book has a tag (ArUco 4x4_1000) on its top edge and the same one on its spine. Its covers have tags of their own: 300 and 600 more.
 
-1. The camera **above the table** sends its picture to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV.
+1. A camera **above each table** sends its picture to `POST /api/detect`. `server/vision.py` finds the tags with OpenCV.
    The camera's position and lens are known (`static/assets/camera.json`) and so is a book's height, so each tag's
    pixels give the book's position and direction. The page shows how far off that is.
+   Where the edge of a shadow runs over a tag, the tag is looked for in two versions of the picture.
    In a pile it sees only the top book. How large the tag looks tells how high the pile is, to about 2 mm.
 2. The camera **on the gripper** reads the spine before the fingers grip a book, so it never takes the wrong one,
    and again after it has put the book down. It also reads the shelves when taking stock.
-3. The camera **on the base** sees the tags of the racks and the table, see above.
-4. The page keeps a list of which book is where in the racks. It starts with a complete one, and taking stock corrects it. The camera above the table cannot see into the racks.
+3. The camera **on the base** sees the tags of the racks and the tables, see above.
+4. The page keeps a list of which book is where in the racks. It starts with a complete one, and taking stock corrects it. The cameras above the tables cannot see into the racks.
 
 The planner gets these positions, never the simulator's own. `tools/make_tags.py` writes the patterns of the tags.
 
@@ -170,7 +174,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Part | Where |
 |---|---|
 | Kinematics (exact inverse), motion planning (RRT-Connect), timing | `server/kinematics.py`, `server/planner.py` (numpy) |
-| Driving: shortest way around the table, the racks and things on the floor | `server/drive.py` |
+| Driving: shortest way around the tables, the racks and things on the floor | `server/drive.py` |
 | Finding things on the floor, and the robot's place, in what the scanner sees | `server/floor.py` |
 | Places and collision boxes | `server/cell.py` |
 | Tag detection, and the robot's place from the tags | `server/vision.py` (OpenCV) |
@@ -187,28 +191,29 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Messaging demo | `/messaging`, `static/js/messaging.js` |
 | Conversion of the robot model | `tools/build_robot.py` |
 
-Units are metres and radians. The origin is on the floor where the robot parks at the table. x points from there to the table, y to the left, z up.
+Units are metres and radians. The origin is on the floor where the robot parks at the main table. x points from there to the table, y to the left, z up.
 
 Good to know:
 
-- The planner keeps the arm, the gripper and the carried book clear of the table, the racks, the other books and the arm itself.
+- The planner keeps the arm, the gripper and the carried book clear of the tables, the racks, the other books and the arm itself.
 - Once the fingers or the suction cup touch a book it is attached to the gripper until the gripper opens. Friction is not simulated.
 - The cameras are where the robot believes they are, and the arm goes exactly where it is told. On a real robot both have to be calibrated.
+- A book that has been under others since the start counts as being on the main table until a camera sees it. So "clear the side table" may leave one that was hidden in a pile.
 - The scanner only minds the base while it drives. The arm does not stop for people beside a parked robot.
 - The robots do not look out for each other's arms. They keep clear by staying apart.
 - Things on the floor are not solid in the physics. Nothing but the scanner keeps the robot from driving through them.
-- The scanner takes anything within 15 cm of a rack or the table on the map for part of it (25 cm while it watches the way).
+- The scanner takes anything within 15 cm of a rack or a table on the map for part of it (25 cm while it watches the way).
 - Joint speeds are limited to about half of what a real UR5e can do. This is a simulation, not a controller for a real robot.
 
 ## API
 
 `POST /api/plan` with `{"joints": [6 angles], "base": [x, y, heading], "take": place, "put": place, "others": [place, ...]}`
 returns `{"stages": [{"name", "points": [{"t", "q"}], "gripper": "close" | "open" | "suck" | "release" | null}], "flat"}`.
-A place is `{"slot": 0-149}` in a rack, `{"tray": 0-3}` on the tray, `{"spot": 0-4}` on the table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
+A place is `{"slot": 0-239}` in a rack, `{"tray": 0-3}` on the tray, `{"spot": 0-4}` on the main table, or `{"position": [x, y, z], "yaw": a, "flat": f}`:
 a book's centre, the direction from its spine to its opening edge, and for a book that lies which cover is up, `"front"` or `"back"`.
 For `put` that may be `"any"`; the answer's `flat` tells which it became. One move cannot take a lying book into a rack. `others` are the books to stay clear of.
 A place may have the `"thickness"` of its book in metres, 0.03 to 0.045. Without it the book counts as 0.045 thick.
-Without `base` the robot is at the table.
+Without `base` the robot is at the main table.
 The points of a `drive` stage also have a `"base"`.
 If `put` is at another parking place, the plan ends with the book in the folded arm and has a `"hold"` number. Drive there, then send
 `{"joints", "base", "hold", "put", "others"}` to put the book down, again with its thickness in `put`.
@@ -218,16 +223,16 @@ A drive goes around what the scanner has `"seen"`, a list of up to 1000 points [
 `{"centre", "yaw", "half"}`, rectangles with half their length and width. The planner answers 400 for malformed input and 422 when there is no motion,
 with an `error` text and a `target` (`"take"`, `"put"`, `"floor"` if something is in the way, or null) that says which place is the trouble.
 
-`POST /api/detect?view=table` with a 1280 x 960 JPEG or PNG returns
-`{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table"}]}`.
+`POST /api/detect?view=table&at=side table` (the main table without `at`) with a 1280 x 960 JPEG or PNG returns
+`{"detections": [{"id", "name", "corners", "position", "yaw", "flat", "thickness", "on_pile", "on_table", "table"}]}`.
 `view=wrist` takes 960 x 720 and returns only `id`, `name` and `corners`. With `&joints=` (6 angles) and `&base=` (x, y, heading),
 separated by commas, a spine in a rack also has its `slot`, and `slots` lists all places in the picture.
 `view=base` takes 960 x 540 and also returns `"location"`: null or `{"at", "base": [x, y, heading], "tags", "error"}`, where `at` is
 the rack or table it was measured from (the one in `&at=`, if it is in sight), `tags` how many of its two tags were seen, and `error` the mismatch in pixels.
 
-`POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is `"table"` or the name of a rack, returns
+`POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is the name of a table or rack, or `"tray"`, returns
 `{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
-if it does not understand.
+if it does not understand. In the answer the place `"table"` means any table.
 
 `POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot", "robot"}]}` that sort a rack, or all without `rack`.
 `books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack

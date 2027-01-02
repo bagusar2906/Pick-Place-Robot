@@ -17,7 +17,7 @@ from aiohttp import WSMsgType, web
 from aiohttp.web_fileresponse import CONTENT_TYPES
 
 from .ask import RACK_NAMES, NotUnderstood, ask, claude
-from .cell import SLOTS, SPOTS, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
+from .cell import MAIN_TABLE, SLOTS, SPOTS, TABLES, THICKNESS, THICKNESSES, TRAY_SLOTS, Place
 from .floor import find_base, find_things, moved
 from .kinematics import ROBOT_FILE, Robot, rotation, translation
 from .planner import Planner, PlanningError
@@ -65,7 +65,7 @@ async def read_json(request):
 # --- pick and place -------------------------------------------------------------------
 
 def read_place(value, name):
-    """A Place from {"slot": n} (in a rack), {"tray": n}, {"spot": n} or {"position", "yaw", "flat"} (on the table).
+    """A Place from {"slot": n} (in a rack), {"tray": n}, {"spot": n} or {"position", "yaw", "flat"} (on a table).
 
     All may have the "thickness" of the book, else it counts as one of the thickest."""
     if not isinstance(value, dict):
@@ -143,12 +143,13 @@ async def plan(request):
 async def detect(request):
     """Finds the tags in an image from the camera named in ?view=, sent as the request body.
 
-    The view "base" sees the racks and the table, and also tells where the robot is, if possible as seen from the one named in ?at=. For the view "wrist" the query may
+    The view "table" is from above a table, the one named in ?at=. The view "base" sees the racks and the tables, and also tells where the robot is, if possible as seen from the one named in ?at=. For the view "wrist" the query may
     have the arm's "joints" and the "base" pose, separated by commas. Then the answer tells in which slots the books are."""
     if request.content_type not in ("image/jpeg", "image/png"):
         return error(400, "send a JPEG or PNG image")
     try:
         image, view = await request.read(), request.query.get("view", "table")
+        table = request.query.get("at", MAIN_TABLE)
         if view == "base":
             found, location = await asyncio.to_thread(request.app[VISION].find_base, image, request.query.get("at"))
             return web.json_response({"detections": found, "location": location})
@@ -157,14 +158,14 @@ async def detect(request):
             tool = translation((*base[:2], 0)) @ rotation((0, 0, 1), base[2]) @ request.app[ROBOT].tcp(np.array(joints))
             found, slots = await asyncio.to_thread(request.app[VISION].read_shelves, image, tool)
             return web.json_response({"detections": found, "slots": slots})
-        found = await asyncio.to_thread(request.app[VISION].detect, image, view)
+        found = await asyncio.to_thread(request.app[VISION].detect, image, view, table)
     except ValueError as e:
         return error(400, str(e))
     return web.json_response({"detections": found})
 
 
 def read_book(value):
-    if (not isinstance(value, dict) or type(value.get("id")) is not int or value.get("place") not in ("table", "tray", *RACK_NAMES)
+    if (not isinstance(value, dict) or type(value.get("id")) is not int or value.get("place") not in ("table", "tray", *TABLES, *RACK_NAMES)
             or any(not isinstance(value.get(key), str) or not 0 < len(value[key]) <= 60 for key in ("title", "color"))):
         raise ValueError('each of the books must have "id", "title", "color" and "place"')
     return {key: value[key] for key in ("id", "title", "color", "place")}

@@ -1,6 +1,7 @@
-"""The robot's surroundings: table, racks and books. Sizes come from cell.json, which the page reads too.
+"""The robot's surroundings: tables, racks and books. Sizes come from cell.json, which the page reads too.
 
-Metres, z up from the floor. At the table the robot parks at the origin and has the table ahead (+x).
+Metres, z up from the floor. At the main table the robot parks at the origin and has the table ahead (+x). Other tables are
+the same as seen from where the robot parks at them. That is the frame in which cell.json gives the size of a table.
 The racks stand elsewhere in the room, each with a parking place in front of it. A book stands upright. Its yaw is the direction from its spine
 to its opening edge, so the robot, which grips it by the spine, points the gripper that way.
 In a book's own frame x is that direction, z points to its top edge and the front cover faces -y.
@@ -120,7 +121,24 @@ def _tray():
 
 
 TRAY_SLOTS, TRAY_BOX = _tray()
-TABLE_BOX = Box((0, 0, 0), 0, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))
+TABLES = {table["name"]: (*map(float, table["parking"]), math.radians(table["angle"])) for table in CELL["tables"]}  # where the robot parks
+MAIN_TABLE = next(iter(TABLES))
+TABLE_BOXES = {name: Box((x, y, 0), yaw, (TABLE["x"][0], TABLE["y"][0], 0), (TABLE["x"][1], TABLE["y"][1], TABLE["top"]))
+               for name, (x, y, yaw) in TABLES.items()}
+
+
+def from_table(name, points):
+    """Points (n x 2) in the frame of a table, in the room."""
+    x, y, yaw = TABLES[name]
+    return np.asarray(points, float) @ to_base((x, y, yaw))[:2, :2] + (x, y)
+
+
+TABLE_MIDDLES = {name: from_table(name, [(sum(TABLE["x"]) / 2, sum(TABLE["y"]) / 2)])[0] for name in TABLES}
+
+
+def table_at(position):
+    """The name of the table closest to a position."""
+    return min(TABLES, key=lambda name: math.dist(TABLE_MIDDLES[name], position[:2]))
 
 
 class Rack:
@@ -154,14 +172,20 @@ class Rack:
 
 
 RACKS = [Rack(**side) for side in RACK["sides"]]
-PARKING = {"table": (0.0, 0.0, 0.0)} | {rack.name: rack.parking for rack in RACKS}  # base poses
+PARKING = TABLES | {rack.name: rack.parking for rack in RACKS}  # base poses
+
+
+def parking_for(place):
+    """The name of the parking place from which the robot reaches a place in the room."""
+    return place.rack or table_at(place.position)
 
 
 def _landmarks():
-    """Corners (4 x 3, clockwise from the top left) of the tags by which the robot finds the table and the racks."""
+    """Corners (4 x 3, clockwise from the top left) of the tags by which the robot finds the tables and the racks."""
     mark = CELL["landmarks"]
-    sides = [("table", np.array([TABLE["x"][0], 0, 0]), 0.0, mark["table"])]
-    sides += [(rack.name, rack.origin, rack.yaw, mark["rack"]) for rack in RACKS]
+    first, *more = [(name, np.array([*from_table(name, [(TABLE["x"][0], 0)])[0], 0]), TABLES[name][2], mark["table"]) for name in TABLES]
+    # The main table has the first tags, then come the racks, then the other tables.
+    sides = [first, *((rack.name, rack.origin, rack.yaw, mark["rack"]) for rack in RACKS), *more]
     found = {}
     for i, (name, origin, yaw, offset) in enumerate(sides):
         ahead, left = np.array([math.cos(yaw), math.sin(yaw), 0]), np.array([-math.sin(yaw), math.cos(yaw), 0])
@@ -177,4 +201,4 @@ def _landmarks():
 LANDMARKS = _landmarks()  # place -> tag -> corners, where the map has them
 SLOTS = [slot for rack in RACKS for slot in rack.slots]  # the page numbers them in the same order
 SPOTS = [Place((CELL["spots"]["radius"] * math.cos(a), CELL["spots"]["radius"] * math.sin(a), TABLE["top"] + HEIGHT / 2), a)
-         for a in np.radians(CELL["spots"]["angles"]).tolist()]  # free places on the table
+         for a in np.radians(CELL["spots"]["angles"]).tolist()]  # free places on the main table
