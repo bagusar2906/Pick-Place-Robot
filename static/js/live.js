@@ -1,7 +1,7 @@
 // How the room gets from the browser that runs it to the pages that show it.
 //
 // room -> pages   {"type": "room", "map", "racks", "robots"}   what it is made of
-//                 {"type": "frame", "robots", "books", "things", "info"}   where everything is. Books, things and info only if they have changed
+//                 {"type": "frame", "robots", "books", "things", "people", "info"}   where everything is. All but the robots only if they have changed
 //                 binary: the number of a robot, that of a camera in CAMERAS, and a JPEG picture
 // page -> room    {"do", ...}, see host.js
 // server          {"type": "host", "up", "trouble"}   whether there is a room
@@ -42,7 +42,7 @@ export class Reporter {
   /** The next frame has everything in it. */
   startAfresh() {
     this.books = this.sim.books.map(() => null);
-    this.things = this.info = null;
+    this.things = this.people = this.info = null;
     this.frames = 0;
   }
 
@@ -60,6 +60,8 @@ export class Reporter {
     const things = sim.floor.things.map(({ id, person, x, y, turn, half, radius }) => ({ id, person, x, y, turn, half, radius }));
     const text = JSON.stringify(things);
     if (text !== this.things) [frame.things, this.things] = [things, text];
+    const { people } = team.library, those = JSON.stringify(people);
+    if (those !== this.people) [frame.people, this.people] = [people, those];
     if (this.frames++ % INFO_EVERY === 0) {
       const info = infoOf(team, status, told), known = JSON.stringify(info);
       if (known !== this.info) [frame.info, this.info] = [info, known];
@@ -73,6 +75,7 @@ function infoOf(team, status, told) {
   return {
     status, told, busy: team.busy, stopped: team.job.stopped, said: team.said, selected: team.selected.index,
     choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
+    library: team.library.info,
     queue: team.queue.map(({ name, kind, book }) => ({ name, kind, book })),
     shelved: [...team.shelved], tabled: [...team.tabled].map(([id, { table, seen }]) => [id, { table, seen }]),
     workers: team.workers.map(({ text, stages, stageAt, trayed, landmark, errand, way, machine }) => ({
@@ -83,7 +86,7 @@ function infoOf(team, status, told) {
 }
 
 /** Shows a frame in a room that does not run itself. */
-export function show({ robots, books = [], things, info }, sim, team) {
+export function show({ robots, books = [], things, people, info }, sim, team) {
   const { cell, floor } = sim, bookWith = (id) => sim.books[id - 1];
   robots.forEach(({ pose, belief, angles, grip }, i) => {
     const { machine } = team.workers[i], { robot } = machine;
@@ -112,7 +115,9 @@ export function show({ robots, books = [], things, info }, sim, team) {
       else floor.place(thing, now.x, now.y);
     }
   }
+  if (people) team.library.showPeople(people);
   if (!info) return;
+  team.library.showInfo(info.library);
   Object.assign(team, { busy: info.busy, job: { stopped: info.stopped }, said: info.said, queue: info.queue, shelved: new Map(info.shelved), tabled: new Map(info.tabled) }, info.choices);
   info.workers.forEach(({ text, stages, stageAt, trayed, landmark, errand, way, closed, sucking, held, riding }, i) => {
     const worker = team.workers[i], { machine } = worker;

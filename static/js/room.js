@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
 import { makeBase, makeBook, makeLandmarks, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
+import { Library } from './library.js';
 import { createSimulation } from './simulation.js';
 import { Team } from './team.js';
 
@@ -27,6 +28,7 @@ export async function furnish(viewer, cell, count, canvasOf, hooks) {
   viewer.scene.add(sim.floor.group);
   const cameras = await createCameras(viewer, robots, canvasOf);
   const team = new Team(sim, cell, cameras, PAINT.map(({ lines }) => lines), hooks);
+  team.library = new Library(sim, team);
   robots.forEach((robot, i) => {
     const { model: chassis, wheels } = makeBase(cell.robot, cell.base, count > 1 ? i + 1 : 0, PAINT[i].shell);
     robot.base.add(chassis, makeTray(cell));

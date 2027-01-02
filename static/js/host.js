@@ -65,7 +65,11 @@ async function main() {
     choose: ({ rack, table, isPiling }) => Object.assign(team, { rack, table, isPiling }),
     run: ({ kind, args, name }) => team.run(kind, args, name),
     send: ({ book, to, rack }) => team.send(book, to, rack),
-    cancel: ({ book }) => team.cancel(book),
+    cancel({ book }) {
+      team.library.drop(book);
+      team.cancel(book);
+    },
+    library: ({ open }) => (open ? team.library.open() : team.library.close()),
     stop: () => team.stop(),
     reset: () => team.byHand(() => {
       team.reset();
@@ -135,6 +139,7 @@ async function main() {
   }
   viewer.start((seconds) => {
     sim.update(seconds);
+    team.library.step(seconds);
     for (const worker of pushes) if (!team.busy || worker.isRolling()) push(worker);
     // In between the robots take pictures of their own. These are only to look at.
     team.workers.forEach(({ cameras }, robot) => {

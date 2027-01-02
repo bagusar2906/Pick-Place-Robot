@@ -94,6 +94,8 @@ input { accent-color: var(--accent); }
 }
 #said:empty { display: none; }
 .stock { margin-bottom: 12px; }
+#lent { margin: 8px 0 4px; font-variant-numeric: tabular-nums; }
+#people { margin: 0; padding: 0; list-style: none; font-size: 13px; }
 #robots { border: 1px solid var(--line); border-radius: 6px; background: #fff; }
 #robots label { display: grid; grid-template-columns: auto 58px 1fr; gap: 8px; align-items: baseline; padding: 7px 10px; border-left: 4px solid var(--paint); cursor: pointer; }
 #robots label + label { border-top: 1px solid var(--line); }

@@ -71,6 +71,7 @@ export function saveRoom(sim, team) {
     })),
     selected: team.selected.index,
     choices: { rack: team.rack, table: team.table, isPiling: team.isPiling },
+    library: team.library.save(),
     shelved: [...team.shelved],
     tabled: [...team.tabled],
   };
@@ -141,6 +142,7 @@ export function restoreRoom(room, sim, team) {
   for (const worker of team.workers) worker.settle();
   team.select(team.workers[room.selected] ?? team.workers[0]);
   Object.assign(team, room.choices);
+  if (room.library) team.library.restore(room.library);
 }
 
 /** The index of the place closest to a point. */

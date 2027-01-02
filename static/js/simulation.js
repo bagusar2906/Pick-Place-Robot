@@ -60,6 +60,11 @@ class Book {
     this.sync();
   }
 
+  /** Whether it is lent, see library.js. Then nothing in the room touches it. */
+  get isOut() { return !this.body.isEnabled(); }
+
+  set isOut(value) { this.body.setEnabled(!value); }
+
   halt() {
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
@@ -132,6 +137,7 @@ class Simulation {
 
   reset() {
     for (const machine of this.machines) machine.reset();
+    for (const book of this.books) book.isOut = false;
     // Every place in the racks has a book but for as many, anywhere, as lie on the tables.
     const gaps = new Set();
     while (gaps.size < ON_TABLE.length) gaps.add(Math.floor(Math.random() * this.cell.slots.length));
@@ -173,9 +179,27 @@ class Simulation {
    * that it is moved over. Books in a gripper, on a robot's tray or with others on top, and moves into another book, are refused.
    */
   moveBook(book, { x, y, turn }) {
-    if (this.isHeld(book) || this.isCovered(book) || this.isRiding(book)) return;
+    if (book.isOut || this.isHeld(book) || this.isCovered(book) || this.isRiding(book)) return;
+    const place = this.placeFor(book, { x, y, turn });
+    if (place) book.moveTo(place);
+  }
+
+  /** Lays a book that somebody brings on the table `name`, on a pile if it can. Returns whether there was room. */
+  layDown(book, name) {
+    const isHere = ({ table }) => table === name, flat = Math.random() < 0.5 ? 'front' : 'back';
+    for (const { x, y, turn } of [...this.cell.pileSpots.filter(isHere).sort(() => Math.random() - 0.5), ...this.cell.spots.filter(isHere)]) {
+      const place = this.placeFor(book, { x, y, turn: turn + 0.2 * (Math.random() - 0.5) }, flat);
+      if (!place) continue;
+      book.isOut = false;
+      book.moveTo(place);
+      return true;
+    }
+    return false;
+  }
+
+  /** Where a book comes to stand, or to lie with the cover `flat` up, if somebody puts it down at x, y: on the closest table, maybe on a pile. Null if others are in the way. */
+  placeFor(book, { x, y, turn }, flat = book.flat) {
     const { table, book: { height }, piles } = this.cell;
-    const { flat } = book;
     const at = this.cell.tables.find(({ name }) => name === this.cell.tableAt({ x, y }));
     const c = Math.cos(at.turn), s = Math.sin(at.turn), dx = x - at.x, dy = y - at.y;  // into the table's frame
     const place = this.cell.fromTable(at, {
@@ -185,17 +209,17 @@ class Simulation {
     });
     const inTheWay = (spot) => this.books.filter((other) => {
       const { position } = other.object;
-      return other !== book && position.z > table.top && position.z < table.top + 0.3
+      return other !== book && !other.isOut && position.z > table.top && position.z < table.top + 0.3
         && footprintsOverlap(this.cell.book, { ...spot, thickness: book.thickness },
           { x: position.x, y: position.y, turn: other.turn, flat: other.flat, thickness: other.thickness });
     });
     const below = inTheWay(place);
-    if (!below.length) return book.moveTo(place);
+    if (!below.length) return place;
     const top = below.reduce((a, b) => (b.object.position.z > a.object.position.z ? b : a));
     const z = top.object.position.z + top.thickness / 2;
     const near = Math.hypot(top.object.position.x - place.x, top.object.position.y - place.y) < 0.08;
-    if (!flat || below.some((other) => !other.flat) || !near || z + book.thickness > table.top + piles.height + 0.002) return;
-    book.moveTo({ x: top.object.position.x, y: top.object.position.y, z: z + book.thickness / 2, turn, flat });
+    if (!flat || below.some((other) => !other.flat) || !near || z + book.thickness > table.top + piles.height + 0.002) return null;
+    return { x: top.object.position.x, y: top.object.position.y, z: z + book.thickness / 2, turn, flat };
   }
 
   /** Whether book `id` really stands in slot `index`. */

@@ -3,6 +3,7 @@ import { COLORS } from './simulation.js';
 import { Worker, post } from './worker.js';
 
 const FETCH = 5;  // books that one click brings to the table
+const MOST_TOLD = 3;  // errands that failed of which the message at the end tells
 /** What the robots can be asked to do, by name. What a job has to remember to go on after a reload of the page it writes into its `args`. */
 const JOBS = {
   fill: (team, { rack }) => team.fillRacks(rack),
@@ -88,6 +89,7 @@ export class Team {
     }
     for (const seen of found) {
       if (!seen.on_table && this.isStored(seen.id)) continue;
+      if (this.bookOf(seen.id)?.isOut) continue;  // somebody at the table has it in their hands
       this.forget(seen.id);  // somebody may have taken it out of where the lists have it
       this.tabled.set(seen.id, { table, seen });
     }
@@ -113,6 +115,7 @@ export class Team {
   }
 
   reset() {
+    this.library?.reset();
     this.sim.reset();
     this.shelved.clear();
     for (const [slot, id] of this.sim.inventory) this.shelved.set(slot, id);
@@ -120,8 +123,9 @@ export class Team {
     for (const worker of this.workers) worker.reset();
   }
 
-  /** Ends the job, and drops those that wait. */
+  /** Ends the job, and drops those that wait. Who waits for a book leaves. */
   stop() {
+    this.library?.dismiss();
     this.queue = [];
     this.job.stopped = true;
     for (const { machine } of this.workers) machine.stop();
@@ -166,6 +170,13 @@ export class Team {
 
   /** Has a robot take one book `to` the "racks", the name of a table, or "table" for any of them. Each robot does one such errand at a time. */
   send(id, to, rack = this.rack) { return this.add({ name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack }); }
+
+  /** Like `send`, but before the first errand in the queue with a book for which `isLater`. */
+  sendFirst(id, to, isLater) {
+    const at = this.queue.findIndex(({ book }) => book !== undefined && isLater(book)), errand = { name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack: '' };
+    if (at < 0) return this.add(errand);
+    this.queue.splice(at, 0, errand);
+  }
 
   /** The jobs to go on with after a reload: what the robots are doing and what waits. */
   get pending() {
@@ -372,6 +383,8 @@ export class Team {
             }
           } else if (error) {
             failed.push(last = error.message);
+            if (failed.length > MOST_TOLD) failed.shift();  // the errands of a library go on for days
+            if (worker.machine.held && this.library?.isOpen) await this.freeHand(worker);
           }
           this.say(last, Boolean(error) && !errand.cancelled);
         }
@@ -387,6 +400,16 @@ export class Team {
     if (failed.length) throw new Error((moved ? `Moved ${moved}. ` : '') + failed.join(' ') + held);
     if (moved + ended < 2) return last + held;
     return `Done. Moved ${count(moved)}.${ended ? ` Cancelled ${ended}.` : ''}${held}`;
+  }
+
+  /** Has a robot put away the book that it still holds after something went wrong, so that it need not wait for somebody. */
+  async freeHand(worker) {
+    try {
+      await worker.putAway();
+    } catch (e) {
+      console.warn(`Robot ${worker.number} cannot put its book away:`, e.message);
+    }
+    if (!worker.machine.held) worker.startAfresh();
   }
 
   /** Has the robots put away the books they hold. Resolves to what was done, in words. */
@@ -516,7 +539,7 @@ export class Team {
 
   /** Takes every book on the tables and on the trays to the racks. */
   async fillRacks(rack = this.rack) {
-    const moved = await this.moveAll(this.sim.books.map(({ id }) => id).filter((id) => this.slotWith(id) === undefined), 'racks', rack, { all: true });
+    const moved = await this.moveAll(this.sim.books.filter(({ id, isOut }) => !isOut && this.slotWith(id) === undefined).map(({ id }) => id), 'racks', rack, { all: true });
     const full = this.shelved.size === this.cell.slots.length ? ' The racks are full.' : '';
     return moved ? `Done. Moved ${count(moved)} to the racks.${full}` : `No book is on a table.${full}`;
   }
@@ -609,7 +632,7 @@ export class Team {
     const { job } = this;
     const consult = async (more) => {
       for (const worker of this.workers) worker.say('Thinking…');
-      const books = this.sim.books.map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) }));
+      const books = this.sim.books.filter(({ isOut }) => !isOut).map(({ id, title, colorName }) => ({ id, title, color: colorName, place: this.rackOf(id) }));
       const send = () => this.unlessStopped(post('/api/ask', { text: args.text, books, ...more }));
       const answer = await send().catch((e) => {
         if (!e.slow || job.stopped) throw e;

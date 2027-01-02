@@ -14,7 +14,7 @@ const any = (list) => list[Math.floor(Math.random() * list.length)];
 
 export class Floor {
   constructor(robots, cell) {
-    Object.assign(this, { robots, cell, things: [], time: 0, count: 0 });
+    Object.assign(this, { robots, cell, things: [], visitors: [], time: 0, count: 0 });  // the visitors are those in library.js
     this.scans = new Map();          // robot -> { time, points } of its latest scan
     this.group = new THREE.Group();  // the models of the things
     /** What the scanner can see of the racks and of the tables' legs, as line pieces [x, y, dx, dy]. */
@@ -72,8 +72,7 @@ export class Floor {
   }
 
   clear() {
-    this.things = [];
-    this.group.clear();
+    for (const thing of [...this.things]) this.remove(thing);
   }
 
   remove(thing) {
@@ -125,7 +124,7 @@ export class Floor {
     const { length, width } = this.cell.base;
     const others = this.robots.filter((other) => other !== robot).flatMap(({ pose: [x, y, turn] }) => outline(x, y, turn, [length / 2, width / 2]));
     const walls = [...this.walls, ...others, ...this.things.flatMap(({ x, y, turn, half }) => (half ? outline(x, y, turn, half) : []))];
-    const discs = this.things.filter(({ radius }) => radius);
+    const discs = [...this.things.filter(({ radius }) => radius), ...this.visitors];
     for (let i = 0; i < SCAN.rays; i++) {
       const angle = (2 * Math.PI * i) / SCAN.rays;
       const dx = Math.cos(heading + angle), dy = Math.sin(heading + angle);
@@ -183,7 +182,8 @@ function makeBox() {
     solid(new THREE.BoxGeometry(2 * a + 0.002, 0.05, height + 0.002), 0xd9bf93, [0, 0, height / 2]));
 }
 
-function makePerson() {
+/** The model of a person, in a shirt of this color. */
+export function makePerson(shirt = 0xe39a4a) {
   const model = new THREE.Group();
   const upright = (top, bottom, height) => new THREE.CylinderGeometry(top, bottom, height, 20).rotateX(Math.PI / 2);
   const legs = [1, -1].map((side) => {
@@ -192,8 +192,8 @@ function makePerson() {
     leg.add(solid(upright(0.075, 0.055, 0.8), 0x2f3b52, [0, 0, -0.4]), solid(new THREE.BoxGeometry(0.24, 0.09, 0.07), 0x22252b, [0.04, 0, -0.805]));
     return leg;
   });
-  const arms = [1, -1].map((side) => solid(upright(0.045, 0.035, 0.6), 0xd98a3d, [0, side * 0.22, 1.12]));
-  model.add(...legs, ...arms, solid(upright(0.17, 0.14, 0.6), 0xe39a4a, [0, 0, 1.14]), solid(new THREE.SphereGeometry(0.11, 24, 16), 0xe7bd97, [0, 0, 1.57]));
+  const arms = [1, -1].map((side) => solid(upright(0.045, 0.035, 0.6), new THREE.Color(shirt).multiplyScalar(0.8), [0, side * 0.22, 1.12]));
+  model.add(...legs, ...arms, solid(upright(0.17, 0.14, 0.6), shirt, [0, 0, 1.14]), solid(new THREE.SphereGeometry(0.11, 24, 16), 0xe7bd97, [0, 0, 1.57]));
   model.userData.legs = legs;
   return model;
 }

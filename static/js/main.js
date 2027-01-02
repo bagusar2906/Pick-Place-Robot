@@ -164,7 +164,7 @@ async function main() {
   function pointedBook() {
     const hit = raycaster.intersectObjects([...bases, ...sim.books.map((book) => book.object)])[0]?.object;
     const book = sim.books.find(({ object }) => object === hit?.parent?.parent);
-    return book && !sim.isHeld(book) && !sim.isRiding(book) && !sim.isCovered(book) ? book : null;
+    return book && !book.isOut && !sim.isHeld(book) && !sim.isRiding(book) && !sim.isCovered(book) ? book : null;
   }
   // Capture phase, so that this runs before the orbit controls see the event.
   viewer.canvas.addEventListener('pointerdown', (event) => {
@@ -256,6 +256,7 @@ async function main() {
     if (text) ask('run', { kind: 'ask', args: { text }, name: `“${text}”` });
   });
   $('stop').addEventListener('click', () => ask('stop'));
+  $('library').addEventListener('click', () => ask('library', { open: !team.library.isOpen }));
   const sendTo = (place, label) => {
     const robot = team.selected;
     ask('run', { kind: 'drive', args: { place, robot: robot.index }, name: `${nameOf(robot).replace('The', 'the')} to the ${label}` });
@@ -395,7 +396,19 @@ async function main() {
     [...$('stages').children].forEach((item, i) => { item.className = i < stageAt ? 'done' : i === stageAt ? 'active' : ''; });
   }
 
+  /** What the people in the library do. */
+  function showLibrary({ isOpen, lent, borrowed, returned, visitors }) {
+    $('library').textContent = isOpen ? 'Close the library' : 'Open the library';
+    const text = `${isOpen ? 'Open' : 'Closed'}. ${count(lent.size)} lent now. So far ${borrowed} borrowed, ${returned} returned.`;
+    if ($('lent').textContent !== text) $('lent').textContent = text;
+    const lines = visitors.map((visitor) => team.library.describe(visitor)), key = lines.join();
+    if ($('people').dataset.shown === key) return;
+    $('people').dataset.shown = key;
+    $('people').replaceChildren(...lines.map((line) => Object.assign(document.createElement('li'), { textContent: line })));
+  }
+
   function refreshPanel() {
+    showLibrary(team.library);
     $('person').textContent = sim.floor.person ? 'Send them away' : 'Let somebody walk';
     $('clear-floor').disabled = !sim.floor.things.length;
     drawings.forEach(({ laser, ghost }, i) => {
@@ -439,14 +452,15 @@ async function main() {
       row.style.order = slot === undefined ? 0 : 1;  // those on the table first
       const listed = team.tabled.get(book.id), found = listed?.seen;
       const task = team.errandOf(book.id);
-      button.disabled = task === 'ending';
+      button.disabled = task === 'ending' || book.isOut;
       const action = task ? 'Cancel' : slot === undefined ? 'To rack' : 'To table';
       if (button.textContent !== action) {
         button.textContent = action;
         button.setAttribute('aria-label', task ? `Cancel moving ${book.name}` : `${book.name} ${action.toLowerCase()}`);
       }
       let text = listed ? `${listed.table}, not in sight so far` : 'not on any list';
-      if (sim.isHeld(book)) text = 'in a gripper';
+      if (book.isOut) text = `lent to ${team.library.lent.get(book.id)}`;
+      else if (sim.isHeld(book)) text = 'in a gripper';
       else if (slot !== undefined) text = `${cell.slots[slot].rack} rack, shelf ${cell.slots[slot].shelf}, place ${cell.slots[slot].place}`;
       else if (carrier) text = `on the tray of ${nameOf(carrier).replace(/^./, (c) => c.toLowerCase())}`;
       else if (found && !found.on_table) text = 'seen, but not standing or on top of a pile';
@@ -458,7 +472,7 @@ async function main() {
       if (detail.textContent !== text) detail.textContent = text;
     }
     for (const { book, inputs, fields } of rows) {
-      const hidden = where.has(book.id) || team.carrierOf(book.id) !== undefined;
+      const hidden = book.isOut || where.has(book.id) || team.carrierOf(book.id) !== undefined;
       for (const field of fields) field.hidden = hidden;
       if (hidden) continue;
       const values = [book.object.position.x * 100, book.object.position.y * 100, book.turn * DEGREES];
