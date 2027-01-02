@@ -17,7 +17,8 @@ export class Team {
     // The list of what is in the racks: slot index -> book id. It starts with a complete one and is kept up
     // to date with what the cameras on the grippers see.
     this.shelved = new Map(sim.inventory);
-    // What is on the tables: book id -> { table, seen }, where `seen` is how a robot last saw it, or null if not, as it may be under another.
+    // What is on the tables: book id -> { table, seen, last }, where `seen` is how a robot last saw it, or null if not, as it may be under another.
+    // Then `last` is how it was before, if a robot ever saw it there.
     this.tabled = new Map();
     this.reserved = new Map();  // slot index -> the robot that is taking a book there
     this.places = new Map();    // parking place -> the robot that is there or on its way there
@@ -58,7 +59,11 @@ export class Team {
 
   /** Puts on the list what a robot has `found` on a whole `table`. Books that should be there and are not in sight may be under others. */
   noteTable(table, found) {
-    for (const entry of this.tabled.values()) if (entry.table === table) entry.seen = null;
+    for (const entry of this.tabled.values()) {
+      if (entry.table !== table) continue;
+      entry.last = entry.seen ?? entry.last;
+      entry.seen = null;
+    }
     for (const seen of found) {
       if (!seen.on_table && this.isStored(seen.id)) continue;
       this.forget(seen.id);  // somebody may have taken it out of where the lists have it
@@ -230,13 +235,15 @@ export class Team {
     return end < 0 ? this.queue : this.queue.slice(0, end);
   }
 
-  /** Takes an errand for `worker` off the queue, if there is one for it: the first, but rather not one where the other robot works. `ready` robots have none. */
+  /** Takes an errand for `worker` off the queue, if there is one for it: the first, but rather not one where the other robot works, or whose book may be under others that leave before. `ready` robots have none. */
   takeErrand(worker, ready) {
     const fits = this.openErrands().filter(({ book }) => {
       const carrier = this.carrierOf(book), best = this.nearest(book);
       return carrier ? carrier === worker : best === worker || !ready.has(best);
     });
-    const errand = fits.find(({ book }) => !worker.isTaken(this.rackOf(book))) ?? fits[0];
+    const isFree = ({ book }) => !worker.isTaken(this.rackOf(book));
+    const isInSight = ({ book }) => this.isStored(book) || Boolean(this.tabled.get(book)?.seen?.on_table);
+    const errand = fits.find((one) => isFree(one) && isInSight(one)) ?? fits.find(isFree) ?? fits[0];
     if (errand) this.queue = this.queue.filter((other) => other !== errand);
     return errand;
   }
@@ -342,6 +349,7 @@ export class Team {
   async moveAll(ids, to, rack = this.rack, { all = false } = {}) {
     const left = new Set(ids), skipped = new Map(), claims = new Map(), active = new Set(), idle = new Set();
     const done = new Set(), looked = new Set();  // books that were moved, and tables that were looked at or are about to be
+    const dug = new Set();    // books that were looked for under others
     const toTable = to !== 'racks';
     for (const id of ids) if (this.carrierOf(id)) claims.set(id, this.carrierOf(id));
     let moved = 0;
@@ -374,7 +382,7 @@ export class Team {
         const fits = worker.freeTray().length && (to !== 'racks' || worker.freeSlots(rack).length > aboard.length + promised);
         // To a table all ride on the tray, as the gripper has to be free to look there first.
         const load = loading && waiting.length && fits && (toTable ? aboard.length < share : open.length - aboard.length > 1 && aboard.length < share - 1);
-        const id = loading && waiting.length && (load || !toTable || !aboard.length) ? waiting[0] : aboard[0];
+        let id = loading && waiting.length && (load || !toTable || !aboard.length) ? waiting[0] : aboard[0];
         if (id === undefined && unknown.length) {
           const [name] = unknown;
           idle.delete(worker);
@@ -390,16 +398,21 @@ export class Team {
         if (id === undefined) {
           // The other robot may uncover one or make room, but not if it waits as well.
           idle.add(worker);
-          if ([...active].every((other) => idle.has(other))) return;
-          if (!await worker.standBy('Waiting for a book that it can take.')) return;
-          continue;
+          if (![...active].every((other) => idle.has(other))) {
+            if (!await worker.standBy('Waiting for a book that it can take.')) return;
+            continue;
+          }
+          // Nobody will. So it looks under the books there itself.
+          id = open.find((other) => this.tabled.has(other) && !dug.has(other) && !worker.isTaken(this.rackOf(other)));
+          if (id === undefined) return;
+          dug.add(id);
         }
         idle.delete(worker);
         if (!load) loading = false;  // this one goes straight there, and then those on the tray
         claims.set(id, worker);
         worker.heading = this.carrierOf(id) ? null : this.rackOf(id);
         try {
-          if (await worker.move(id, load ? 'tray' : to, { rack }) === null) return;
+          if (await worker.move(id, load ? 'tray' : to, { rack, dig: dug.has(id) }) === null) return;
           if (!load) {
             left.delete(id);
             done.add(id);
@@ -408,7 +421,7 @@ export class Team {
           skipped.clear();  // the book that moved may have been in the way
         } catch (e) {
           if (worker.machine.held || !(e.noMotion || e.unseen)) throw e;
-          if (e.unseen) continue;  // it is among the missing now
+          if (e.unseen && !dug.has(id)) continue;  // it is among the missing now
           skipped.set(id, `${this.nameOf(id)}: ${e.message}`);
           if (worker.trayWith(id) === undefined) claims.delete(id);
         } finally {

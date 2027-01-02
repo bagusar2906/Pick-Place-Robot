@@ -176,7 +176,9 @@ There is no camera above the tables, so the robots only know what one of them ha
 - They keep a list of which book is in which place of a rack or on which table. It starts with a correct one. Where on a table a book lies they only know after a look.
 - A robot looks each time it has parked at a table, as it never stands in quite the same place twice, and again after it has taken a book with the suction cup or put one down there.
 - If you move a book on a table, they do not notice before the next look. The page says so beside the book.
-- If a book is not where the list has it, the robot looks for it on the other table too. If it is in sight on neither, the page says so and the robots go on with the next one.
+- If a book is not in sight on the table where the list has it, it may be under others. The robot sets those aside, pile by pile, until it sees the book. They stay on that table.
+  If there is no space for that, it first lays a book that stands there on another pile. Books that are in sight are taken before the hidden ones.
+- If that does not help, the robot looks at the other table too. If the book is in sight on neither, the page says so and the robots go on with the next one.
 - A book in the gripper blocks the camera's view. So books for a table ride on the tray, and the robot looks at the table before it takes them off.
   Only if the tray is full does it put a book from the gripper where the last look showed room.
 
