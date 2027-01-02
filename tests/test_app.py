@@ -24,6 +24,30 @@ async def test_pages_and_script_types(client):
         assert response.status == 200 and response.content_type == "text/javascript"
 
 
+async def test_keeps_the_state_of_the_page(aiohttp_client, tmp_path):
+    file = tmp_path / "state.json"
+    client = await aiohttp_client(create_app(file))
+    assert await (await client.get("/api/state")).json() == {}
+    for part in ({"room": {"books": [1]}}, {"page": {"folded": []}}, {"room": {"books": [2]}}):
+        assert (await client.post("/api/state", json=part)).status == 200
+    kept = {"room": {"books": [2]}, "page": {"folded": []}}
+    assert await (await client.get("/api/state")).json() == kept
+    after_restart = await aiohttp_client(create_app(file))
+    assert await (await after_restart.get("/api/state")).json() == kept
+    for bad in ({}, {"other": {}}, {"room": 3}, {"room": {}, "other": {}}):
+        assert (await client.post("/api/state", json=bad)).status == 400
+    assert (await client.post("/api/state", data='{"room": {}}')).status == 400
+    assert await (await client.get("/api/state")).json() == kept
+
+
+@pytest.mark.parametrize("text", ["", "{", "[]", '{"room": 3}'])
+async def test_starts_afresh_if_the_state_is_damaged(aiohttp_client, tmp_path, text):
+    file = tmp_path / "state.json"
+    file.write_text(text)
+    client = await aiohttp_client(create_app(file))
+    assert await (await client.get("/api/state")).json() == {}
+
+
 async def test_plan(client):
     reply = await (await client.post("/api/plan", json=PLAN)).json()
     assert [s["name"] for s in reply["stages"]] == ["approach", "reach", "lift", "fold"] and reply["hold"] in (0, 1)

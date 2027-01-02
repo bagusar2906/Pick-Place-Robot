@@ -10,6 +10,7 @@ import logging
 import math
 import random
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -39,6 +40,9 @@ ROBOT = web.AppKey("robot", Robot)
 CLAUDE = web.AppKey("claude", object)
 SOCKETS = web.AppKey("sockets", dict)
 IDS = web.AppKey("ids", itertools.count)
+STATE = web.AppKey("state", dict)
+STATE_FILE = web.AppKey("state_file", object)
+STATE_PARTS = {"room", "page"}
 
 
 def error(status, message):
@@ -230,6 +234,44 @@ async def sort(request):
         {"id": book, "slot": None if isinstance(slot, Tray) else slot, "robot": robot} for book, slot, robot in moves]})
 
 
+# --- what the page looks like after a reload --------------------------------------------
+
+def read_state(path):
+    """What was saved last, or nothing."""
+    if path is None or not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text("utf-8"))
+        return {name: part for name, part in state.items() if name in STATE_PARTS and isinstance(part, dict)}
+    except (OSError, ValueError, AttributeError) as e:
+        log.warning("%s cannot be read, so the page starts afresh: %s", path, e)
+        return {}
+
+
+async def state(request):
+    return web.json_response(request.app[STATE])
+
+
+async def save_state(request):
+    """Keeps the "room", the "page" or both, as the page sent them. Only the page knows what is in there."""
+    try:
+        body = await read_json(request)
+        if not body or not body.keys() <= STATE_PARTS or not all(isinstance(part, dict) for part in body.values()):
+            raise ValueError('send "room", "page" or both, each a JSON object')
+    except ValueError as e:
+        return error(400, str(e))
+    request.app[STATE].update(body)
+    if path := request.app[STATE_FILE]:
+        try:
+            # Another file first, so that there is always a whole one.
+            draft = path.with_name(path.name + ".new")
+            draft.write_text(json.dumps(request.app[STATE]), "utf-8")
+            draft.replace(path)
+        except OSError as e:
+            log.warning("The state of the page was not written to %s: %s", path, e)
+    return web.json_response({})
+
+
 # --- messaging demo -------------------------------------------------------------------
 # page -> server   {"type": "pose", "position", "rotation"}            the cube reports where it is
 #                  {"type": "next_position", "position"}               the cube asks where to go
@@ -325,12 +367,15 @@ async def no_stale_files(request, handler):
     return response
 
 
-def create_app():
+def create_app(state_file=None):
+    """The state of the page is kept in `state_file`, or without one only as long as the server runs."""
     app = web.Application(middlewares=[no_stale_files], client_max_size=8 * 1024 * 1024)
     app[ROBOT] = Planner().robot
     app[VISION] = Vision()
     app[CLAUDE] = claude()
     app[SOCKETS] = {}
+    app[STATE_FILE] = state_file
+    app[STATE] = read_state(state_file)
     app[IDS] = itertools.count(1)
     app.add_routes([
         web.get("/", page("index.html")),
@@ -339,6 +384,8 @@ def create_app():
         web.post("/api/detect", detect),
         web.post("/api/ask", wish),
         web.post("/api/sort", sort),
+        web.get("/api/state", state),
+        web.post("/api/state", save_state),
         web.post("/api/color", color),
         web.get("/api/objects/{name}/pose", object_pose),
         web.get("/ws", messages),
@@ -351,10 +398,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--state", type=Path, default=STATIC.parent / "state.json", help="where to keep what the page looks like")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
-    web.run_app(create_app(), host=args.host, port=args.port)
+    web.run_app(create_app(args.state), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

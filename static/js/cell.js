@@ -1,6 +1,7 @@
 // The robot's surroundings: sizes and places from cell.json (the server reads it too), and their models.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { markOf } from './state.js';
 
 const shadows = (mesh) => Object.assign(mesh, { castShadow: true, receiveShadow: true });
 const box = (size, centre, material) => {
@@ -11,8 +12,11 @@ const box = (size, centre, material) => {
 
 const RACK_SHIFT = 0.04, RACK_TURN = 2;  // m and degrees that a rack may stand off its place on the map
 
-export async function loadCell() {
-  const cell = await (await fetch('/static/assets/cell.json')).json();
+/** With a saved `room` the racks stand where they did then. */
+export async function loadCell(room) {
+  const text = await (await fetch('/static/assets/cell.json')).text();
+  const cell = JSON.parse(text);
+  cell.mark = markOf(text);
   const { rack, spots, table, tables, book } = cell;
   const radians = THREE.MathUtils.degToRad;
 
@@ -28,7 +32,7 @@ export async function loadCell() {
   cell.slots = slotsOf(rack.sides);
   /** Where the racks and their slots really are. The robot is not told: cell.json is only its map. */
   const off = (most) => (2 * Math.random() - 1) * most;
-  cell.realSides = rack.sides.map(({ name, angle, position: [x, y] }) => (
+  cell.realSides = room?.map === cell.mark ? room.racks : rack.sides.map(({ name, angle, position: [x, y] }) => (
     { name, angle: angle + off(RACK_TURN), position: [x + off(RACK_SHIFT), y + off(RACK_SHIFT)] }));
   cell.realSlots = slotsOf(cell.realSides);
 

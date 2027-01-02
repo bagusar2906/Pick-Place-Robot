@@ -246,7 +246,7 @@ export class Team {
       if (worker.isTaken(this.rackOf(book)) && worker.others.some(({ errand }) => errand)) return false;
       return best === worker || !ready.has(best);
     });
-    const isFree = ({ book }) => !worker.isTaken(this.rackOf(book));
+    const isFree = ({ book }) => this.carrierOf(book) === worker || !worker.isTaken(this.rackOf(book));
     const isInSight = ({ book }) => this.isStored(book) || Boolean(this.tabled.get(book)?.seen?.on_table);
     const errand = fits.find((one) => isFree(one) && isInSight(one)) ?? fits.find(isFree) ?? fits[0];
     if (errand) this.queue = this.queue.filter((other) => other !== errand);

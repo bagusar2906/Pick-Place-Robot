@@ -3,6 +3,7 @@ import { loadRobot } from './robot.js';
 import { createCameras } from './camera.js';
 import { loadCell, makeBase, makeBook, makeHighlight, makeLandmarks, makeOutline, makeRack, makeSuctionCup, makeTable, makeTray, standRack } from './cell.js';
 import { createSimulation } from './simulation.js';
+import { fits, keepState, loadState, restoreRoom, saveRoom } from './state.js';
 import { Team } from './team.js';
 import { createViewer } from './viewer.js';
 import { DRAWN } from './worker.js';
@@ -24,7 +25,8 @@ function setStatus(text, bad = false) {
 }
 
 async function main() {
-  const cell = await loadCell();
+  const { room, page = {} } = await loadState();
+  const cell = await loadCell(room);
   const robots = await Promise.all(PAINT.slice(0, ROBOTS).map(() => loadRobot(cell.robot.height)));
   const bases = robots.map(({ base }) => base);
   const sim = await createSimulation(robots, cell);
@@ -225,7 +227,12 @@ async function main() {
   for (const { name } of cell.tables) $('table').append(new Option(name, name));
   const choose = () => Object.assign(team, { rack: $('rack').value, table: $('table').value, isPiling: $('table-mode').value === 'pile' });
   for (const id of ['rack', 'table', 'table-mode']) $(id).addEventListener('change', choose);
-  choose();  // browsers may keep a choice over a reload
+  const choices = ['rack', 'table', 'table-mode', 'sort-rack', 'sort-by'].map($);
+  for (const field of choices) {
+    const chosen = page.choices?.[field.id];
+    if ([...field.options].some(({ value }) => value === chosen)) field.value = chosen;
+  }
+  choose();
   $('to-racks').disabled = $('to-table').disabled = false;
   $('to-racks').addEventListener('click', () => {
     const { rack } = team;
@@ -305,6 +312,7 @@ async function main() {
   // --- camera pictures --------------------------------------------------------------
 
   const views = Object.fromEntries(Object.keys(team.selected.cameras).map((name) => [name, document.querySelector(`[data-camera="${name}"]`)]));
+  const pictures = {};  // name -> how to save and restore where it is
   let topmost = 0;
   const isShown = (name) => !$('cameras').hidden && !team.selected.cameras[name].canvas.hidden;
   const show = (button, element, shown) => {
@@ -351,18 +359,24 @@ async function main() {
       shift(0, 0);
     });
     window.addEventListener('resize', () => shift(0, 0));
+    pictures[name] = {
+      save: () => ({ ...offset, folded: canvas.hidden }),
+      restore({ x, y, folded: isFolded }) {
+        show(button, canvas, !isFolded);
+        shift(x, y);
+      },
+    };
   }
-  $('toggle-cameras').addEventListener('click', () => {
-    show($('toggle-cameras'), $('cameras'), $('cameras').hidden);
-    $('toggle-cameras').textContent = $('cameras').hidden ? 'Show cameras' : 'Hide cameras';
-  });
+  const showCameras = (isShown) => {
+    show($('toggle-cameras'), $('cameras'), isShown);
+    $('toggle-cameras').textContent = isShown ? 'Hide cameras' : 'Show cameras';
+  };
+  $('toggle-cameras').addEventListener('click', () => showCameras($('cameras').hidden));
 
-  // What is folded in the panel stays so over a reload.
-  const folded = new Set((localStorage.getItem('folded') ?? '').split(','));
+  const folded = new Set(page.folded);
   const fold = (name, isFolded) => {
     if (isFolded) folded.add(name);
     else folded.delete(name);
-    localStorage.setItem('folded', [...folded].filter(Boolean).join());
   };
   for (const section of document.querySelectorAll('[data-fold]')) {
     section.open = !folded.has(section.dataset.fold);
@@ -378,6 +392,8 @@ async function main() {
     fold('panel', $('panel').hidden);
   });
   $('stop-here').addEventListener('click', () => team.stop());
+  for (const [name, layout] of Object.entries(page.pictures ?? {})) pictures[name]?.restore(layout);  // now that it is clear how much room there is
+  if (page.camerasHidden) showCameras(false);
 
   // --- every frame ----------------------------------------------------------------
 
@@ -479,7 +495,37 @@ async function main() {
     }
   }
 
+  // --- over a reload --------------------------------------------------------------
+  // The server keeps the room and the layout of the page.
+
+  const { camera, controls } = viewer;
+  if (page.view) {
+    camera.position.fromArray(page.view.eye);
+    controls.target.fromArray(page.view.target);
+    controls.update();
+  }
   setStatus('Ready.');
+  if (fits(room, cell.mark, ROBOTS)) {
+    try {
+      restoreRoom(room, sim, team);
+      if (room.busy) setStatus('The page was reloaded, which stopped the robots. Everything is where it was.');
+    } catch (e) {
+      console.error('The saved room cannot be restored:', e);
+      team.reset();
+    }
+  }
+  if (team.workers[page.robot]) select(team.workers[page.robot]);
+  const places = (vector) => vector.toArray().map((v) => Math.round(v * 1000) / 1000);
+  keepState({
+    room: () => saveRoom(sim, team),
+    page: () => ({
+      folded: [...folded].sort(), camerasHidden: $('cameras').hidden, robot: team.selected.index,
+      pictures: Object.fromEntries(Object.entries(pictures).map(([name, picture]) => [name, picture.save()])),
+      choices: Object.fromEntries(choices.map(({ id, value }) => [id, value])),
+      view: { eye: places(camera.position), target: places(controls.target) },
+    }),
+  });
+
   let sinceRefresh = 1;
   viewer.start((seconds) => {
     sim.update(seconds);

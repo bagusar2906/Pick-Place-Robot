@@ -77,6 +77,7 @@ export class Worker {
     this.wants = null;     // the one it is waiting for
     this.heading = null;   // the one where the book is that it is about to take
     this.errand = null;    // the one it does, see team.js
+    this.moving = null;    // the book that it has taken off the lists, until it is on them again
     this.isHolding = false;  // whether it only waits for somebody to take the book out of its gripper
     this.queued = false;   // whether it waits for the other one to have driven
     this.clearStages();
@@ -607,6 +608,7 @@ export class Worker {
     try {
       return await this.carryOnce(id, take, choose, toPut, where, seen, { team, cell, machine, cameras });
     } finally {
+      this.moving = null;
       for (const [slot, worker] of team.reserved) if (worker === this) team.reserved.delete(slot);
     }
   }
@@ -665,6 +667,7 @@ export class Worker {
       throw new Error(`The gripper could not get hold of ${name}.`);
     }
     forget();
+    this.moving = id;
 
     let next = grip + 1;
     if (hold !== null) {
@@ -688,6 +691,7 @@ export class Worker {
     const backedOff = stages.findIndex((stage) => stage.name === 'retreat') + 1;
     const enlist = () => {
       team.forget(id);
+      this.moving = null;
       if (target.i !== undefined) team.shelved.set(target.i, id);
       else if (target.tray !== undefined) this.trayed.set(target.tray, id);
       else {

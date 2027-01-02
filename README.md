@@ -48,7 +48,10 @@ and then the fingers take it to the rack. On the way back it goes in reverse.
   A robot that had the book in its gripper by then holds it until you press **Open gripper** or **Let go** with that robot chosen. Then it takes the next one.
   Moving the arm by hand, the gripper's button and **Reset scene** stop the robots first. A push comes when the robot drives with its arm folded.
 - The pictures of the cameras can be dragged by their title. A click on it hides or shows one, **Hide cameras** all of them.
-- Click a heading in the panel to fold that part, **Hide panel** to give the whole window to the scene. The page remembers both. **Stop** stays in reach either way.
+- Click a heading in the panel to fold that part, **Hide panel** to give the whole window to the scene. **Stop** stays in reach either way.
+- A reload of the page changes nothing: the server keeps where the books, the robots and the things on the floor are, what the robots know, and how the page is laid out.
+  Only the jobs end, as with **Stop**. All this is in `state.json`, so it outlives a restart of the server too. `--state` names another file. **Reset scene** starts the room afresh, and so does a change in `cell.json` or in the number of robots.
+  Every window shows a room of its own, and the last one in which something changed is kept. So use one at a time.
 - Point at a bookshelf to see its number, its name and how full it is. They are numbered in the order of `rack.sides` in `static/assets/cell.json`.
 - Drag a book to move it on a table, to the other one, onto a pile, or out of a rack. Only the top book of a pile can move.
 - A book is skipped, with the reason, if its spine faces away from the robot or a neighbour leaves no room for the gripper.
@@ -203,6 +206,7 @@ The planner gets these positions, never the simulator's own. `tools/make_tags.py
 | Who does what, and who may go where | `static/js/team.js` |
 | Boxes, the person and the laser scanner | `static/js/floor.js` |
 | Cameras and controls | `static/js/camera.js`, `main.js` |
+| What outlives a reload | `static/js/state.js` |
 | Messaging demo | `/messaging`, `static/js/messaging.js` |
 | Conversion of the robot model | `tools/build_robot.py` |
 
@@ -248,6 +252,8 @@ the rack or table it was measured from (the one in `&at=`, if it is in sight), `
 `POST /api/ask` with `{"text", "books": [{"id", "title", "color", "place"}]}`, where `place` is the name of a table or rack, or `"tray"`, returns
 `{"actions": [{"do": "move", "books": [ids], "to"} or {"do": "drive" | "check", "to"} or {"do": "sort", "to", "by": "title" | "color"}], "reply", "by": "rules" | "claude"}`, or 422 with an `error`
 if it does not understand. In the answer the place `"table"` means any table.
+
+`GET /api/state` returns what the page saved with `POST /api/state`: `{"room", "page"}`, each an object that only the page looks into. A part that is not sent stays as it was.
 
 `POST /api/sort` with `{"rack", "at", "books": [{"id", "slot"}]}` returns `{"moves": [{"id", "slot", "robot"}]}` that sort a rack, or all without `rack`.
 `books` are all books in the racks and on the tray, in the wanted order. The `slot` null means the tray, and `at` is the rack
