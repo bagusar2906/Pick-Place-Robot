@@ -40,19 +40,17 @@ export class Library {
     this.nextAt = 0;            // when somebody may come in
   }
 
-  /** Lets people in. The books that lie on the tables go to the racks, to make space. */
+  /** Switches the library on: people come in. The books that lie on the tables go to the racks, to make space. */
   open() {
     this.isOpen = true;
     for (const id of this.team.tabled.keys()) if (!this.visitors.some(({ wants }) => wants === id)) this.toShelve.set(id, 0);
   }
 
-  /** Lets nobody in any more. Who is there still gets a book. */
-  close() { this.isOpen = false; }
-
-  /** The robots were stopped: all leave, with the books they have in their hands. */
-  dismiss() {
-    this.close();
+  /** Switches it off: all leave, with the books they have in their hands, and what waits for the robots because of them is dropped. They finish what they are doing. */
+  close() {
+    this.isOpen = false;
     this.toShelve.clear();
+    this.team.queue = this.team.queue.filter(({ forLibrary }) => !forLibrary);
     for (const visitor of this.visitors) this.leave(visitor);
   }
 

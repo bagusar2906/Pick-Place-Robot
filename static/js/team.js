@@ -125,7 +125,7 @@ export class Team {
 
   /** Ends the job, and drops those that wait. Who waits for a book leaves. */
   stop() {
-    this.library?.dismiss();
+    this.library?.close();
     this.queue = [];
     this.job.stopped = true;
     for (const { machine } of this.workers) machine.stop();
@@ -171,9 +171,9 @@ export class Team {
   /** Has a robot take one book `to` the "racks", the name of a table, or "table" for any of them. Each robot does one such errand at a time. */
   send(id, to, rack = this.rack) { return this.add({ name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack }); }
 
-  /** Like `send`, but before the first errand in the queue with a book for which `isLater`. */
+  /** Like `send`, but for the library, and before the first errand in the queue with a book for which `isLater`. */
   sendFirst(id, to, isLater) {
-    const at = this.queue.findIndex(({ book }) => book !== undefined && isLater(book)), errand = { name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack: '' };
+    const at = this.queue.findIndex(({ book }) => book !== undefined && isLater(book)), errand = { name: `${this.nameOf(id)} to the ${to}`, book: id, to, rack: '', forLibrary: true };
     if (at < 0) return this.add(errand);
     this.queue.splice(at, 0, errand);
   }
@@ -181,7 +181,7 @@ export class Team {
   /** The jobs to go on with after a reload: what the robots are doing and what waits. */
   get pending() {
     const open = !this.busy || this.job.stopped ? [] : this.doing ? [this.doing] : this.workers.map(({ errand }) => errand).filter((errand) => errand && !errand.cancelled);
-    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear').map(({ name, kind, args, book, to, rack }) => ({ name, kind, args, book, to, rack }));
+    return [...open, ...this.queue].filter(({ kind }) => kind !== 'clear').map(({ name, kind, args, book, to, rack, forLibrary }) => ({ name, kind, args, book, to, rack, forLibrary }));
   }
 
   /** Goes on with the `jobs` that were `pending`. First the robots put away what they hold. */

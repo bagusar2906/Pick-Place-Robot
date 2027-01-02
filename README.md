@@ -85,17 +85,18 @@ when any table will do, a robot takes the one where the other is not.
 
 ## The library
 
-**Open the library** lets people in. They walk up to the far side of a table, hand in a book, ask for another one, or both. What they bring goes to
+The switch **Visitors borrow and return books** turns this on and off. It is off at first. With it on, people come in. They walk up to the far side of a table, hand in a book, ask for another one, or both. What they bring goes to
 the racks, and what they want comes to their table (`static/js/library.js`). Somebody else comes in as soon as fewer errands are open than the robots
 and two more, so the robots always have something to do. At most two people stand at each table, and no more come to one that has five books.
 
 - At first all borrow. The more books are lent, the more people bring one back. On average about ten are lent.
-- The books that lie on the tables when it opens go to the racks too, to make space. Books that you ask for later stay where you have them brought.
+- The books that lie on the tables when you switch it on go to the racks too, to make space. Books that you ask for later stay where you have them brought.
 - What people want goes before what only has to be put away.
 - People reach onto a table only while no robot works there, as the robots rely on what they saw. Each looks at the table again when it gets there.
 - Your own jobs go on as usual. One for all robots, such as **Sort**, waits for the errands before it, and the people wait for it.
-- If the robots fail twice to bring a book, the person leaves without it. A robot that still holds a book after a failure puts it away by itself while the library is open.
-- **Close the library** lets nobody else in, but who is there still gets a book. **Stop** sends all of them away. **Cancel** beside a book sends away who waits for it.
+- If the robots fail twice to bring a book, the person leaves without it. A robot that still holds a book after a failure puts it away by itself while the visitors are on.
+- Switched off, all people leave and their waiting errands are dropped. The robots finish the book they are at, and your own jobs go on. Books that are lent stay away until you switch it on again, or press **Reset scene**.
+- **Stop** switches it off too. **Cancel** beside a book sends away who waits for it.
 - A book that is lent is on no list of the robots. The page says who has it. All this goes on after a restart of the server.
 
 ## Asking for books

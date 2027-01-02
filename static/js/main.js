@@ -256,7 +256,10 @@ async function main() {
     if (text) ask('run', { kind: 'ask', args: { text }, name: `“${text}”` });
   });
   $('stop').addEventListener('click', () => ask('stop'));
-  $('library').addEventListener('click', () => ask('library', { open: !team.library.isOpen }));
+  $('library').addEventListener('change', () => {
+    team.library.isOpen = $('library').checked;  // until the room says so itself
+    ask('library', { open: team.library.isOpen });
+  });
   const sendTo = (place, label) => {
     const robot = team.selected;
     ask('run', { kind: 'drive', args: { place, robot: robot.index }, name: `${nameOf(robot).replace('The', 'the')} to the ${label}` });
@@ -398,8 +401,9 @@ async function main() {
 
   /** What the people in the library do. */
   function showLibrary({ isOpen, lent, borrowed, returned, visitors }) {
-    $('library').textContent = isOpen ? 'Close the library' : 'Open the library';
-    const text = `${isOpen ? 'Open' : 'Closed'}. ${count(lent.size)} lent now. So far ${borrowed} borrowed, ${returned} returned.`;
+    $('library').checked = isOpen;
+    $('lent').hidden = !isOpen && !lent.size;
+    const text = `${count(lent.size)} lent now. ${isOpen ? `So far ${borrowed} borrowed, ${returned} returned.` : 'They come back once visitors are on again.'}`;
     if ($('lent').textContent !== text) $('lent').textContent = text;
     const lines = visitors.map((visitor) => team.library.describe(visitor)), key = lines.join();
     if ($('people').dataset.shown === key) return;
