@@ -407,6 +407,7 @@ async function main() {
     $('lent').hidden = !isOpen && !lent.size;
     const text = `${count(lent.size)} lent now. ${isOpen ? `So far ${borrowed} borrowed, ${returned} returned.` : 'They come back once visitors are on again.'}`;
     if ($('lent').textContent !== text) $('lent').textContent = text;
+    team.library.showLabels();
     const lines = visitors.map((visitor) => team.library.describe(visitor)), key = lines.join();
     if ($('people').dataset.shown === key) return;
     $('people').dataset.shown = key;

@@ -89,6 +89,7 @@ The switch **Visitors borrow and return books** turns this on and off. It is off
 the racks, and what they want comes to their table (`static/js/library.js`). Somebody else comes in as soon as fewer errands are open than the robots
 and two more, so the robots always have something to do. At most two people stand at each table, and no more come to one that has five books.
 
+- The text over each person's head, and the list in the panel, say what they want, borrowed, bring back or returned. The robots' cameras do not see that text.
 - At first all borrow. The more books are lent, the more people bring one back. On average about ten are lent.
 - The books that lie on the tables when you switch it on go to the racks too, to make space. Books that you ask for later stay where you have them brought.
 - What people want goes before what only has to be put away.

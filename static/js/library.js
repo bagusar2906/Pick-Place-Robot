@@ -1,6 +1,8 @@
 // The people who use the library: they walk up to the far side of a table, hand in books and ask for others. What they bring and want becomes
 // errands for the robots, see team.js. As soon as the robots have too little to do, somebody else comes in.
+import * as THREE from 'three';
 import { makePerson } from './floor.js';
+import { DRAWN } from './worker.js';
 
 const NAMES = ['Ayu', 'Budi', 'Citra', 'Dewi', 'Eko', 'Fitri', 'Gita', 'Hadi', 'Indah', 'Joko', 'Kirana', 'Lukman', 'Maya', 'Nina', 'Omar', 'Putri', 'Rizal', 'Sari', 'Tono', 'Wulan'];
 const SHIRTS = [0x3f8f8a, 0xb5527a, 0x6a62b8, 0x5c9650, 0xc0503f, 0x3d77b5];
@@ -19,6 +21,8 @@ const MOST_ON_TABLE = 5;  // books on a table, with those on their way there. Th
 const BOTH = 0.4;        // how often somebody who hands in a book wants another one
 const RETRY = 20;        // s before the robots try something again that failed
 const TRIES = 2;         // how often they try to bring a book before the person leaves without it
+
+const LABEL = { width: 512, height: 128, size: 0.05, above: 1.8, raised: 1.4 };  // pixels, share of the view, m above the floor, and labels by which that on the second lane is higher, so that it does not cover its neighbour's
 
 const round = (v) => Math.round(v * 1000) / 1000;
 const any = (list) => list[Math.floor(Math.random() * list.length)];
@@ -72,6 +76,8 @@ export class Library {
   remove(visitor) {
     this.visitors.splice(this.visitors.indexOf(visitor), 1);  // the scanners look at this same list
     this.sim.floor.group.remove(visitor.object);
+    visitor.label?.material.map.dispose();
+    visitor.label?.material.dispose();
   }
 
   leave(visitor) { Object.assign(visitor, { brings: null, wants: null, isLeaving: true }); }
@@ -103,7 +109,7 @@ export class Library {
     if (brings === null && wants === null) return;
     const name = brings === null ? any(NAMES.filter((one) => !this.visitors.some((other) => other.name === one))) : this.lent.get(brings);
     const { x, y, turn } = this.onLane({ table, lane }, DOOR);
-    this.add({ id: ++this.count, name, shirt: any(SHIRTS), radius: RADIUS, table, lane, x, y, turn, brings, wants, holds: brings, tries: 0, askAt: 0, isLeaving: false });
+    this.add({ id: ++this.count, name, shirt: any(SHIRTS), radius: RADIUS, table, lane, x, y, turn, brings, wants, holds: brings, took: null, gave: null, tries: 0, askAt: 0, isLeaving: false });
   }
 
   /** A book in the racks that nobody has asked for, or null. */
@@ -129,7 +135,7 @@ export class Library {
     this.disturb(table);
     this.lent.delete(id);
     this.returned += 1;
-    Object.assign(visitor, { brings: null, holds: null });
+    Object.assign(visitor, { brings: null, holds: null, gave: id });
     team.tabled.set(id, { table, seen: null });
     this.toShelve.set(id, 0);
   }
@@ -149,7 +155,7 @@ export class Library {
       this.lent.set(id, visitor.name);
       this.borrowed += 1;
       this.leave(visitor);
-      visitor.holds = id;
+      visitor.holds = visitor.took = id;
       return;
     }
     if (now < visitor.askAt || !this.canAsk) return;
@@ -212,7 +218,7 @@ export class Library {
   // --- for the page and for a restart -------------------------------------------------
 
   /** The people, without their models. */
-  get people() { return this.visitors.map(({ object, walked, x, y, turn, ...rest }) => ({ ...rest, x: round(x), y: round(y), turn: round(turn) })); }
+  get people() { return this.visitors.map(({ object, label, walked, x, y, turn, ...rest }) => ({ ...rest, x: round(x), y: round(y), turn: round(turn) })); }
 
   get info() { return { isOpen: this.isOpen, lent: [...this.lent], borrowed: this.borrowed, returned: this.returned }; }
 
@@ -244,10 +250,61 @@ export class Library {
     for (const book of this.sim.books) book.isOut = this.lent.has(book.id);
   }
 
-  /** What somebody is doing, in words. */
-  describe({ name, brings, wants, holds, table, isLeaving }) {
-    const title = (id) => this.team.bookOf(id).title;
-    if (isLeaving) return `${name} leaves${holds === null ? '' : ` with ${title(holds)}`}.`;
-    return `${name}, ${table}: ${[brings !== null && `returns ${title(brings)}`, wants !== null && `wants ${title(wants)}`].filter(Boolean).join(', ')}.`;
+  /** What somebody borrows and returns, a line for each. */
+  deedsOf({ brings, wants, took = null, gave = null }) {
+    const line = (words, id) => (id === null ? null : `${words} ${this.team.bookOf(id).title}`);
+    return [line('returns', brings), line('returned', gave), line('borrows', wants), line('borrowed', took)].filter(Boolean);
   }
+
+  /** What somebody is doing, in words. */
+  describe(visitor) {
+    return `${visitor.name}, ${visitor.isLeaving ? 'leaving' : visitor.table}: ${this.deedsOf(visitor).join(', ') || 'no book'}.`;
+  }
+
+  /** Writes over everybody's head who they are, and what they borrow and return. For those who look at the page: the robots' cameras do not see it. */
+  showLabels() {
+    for (const visitor of this.visitors) {
+      const lines = [visitor.name, this.deedsOf(visitor).join(', ') || 'no book'], text = lines.join();
+      visitor.label ??= makeLabel(visitor);
+      const { material: { map }, userData } = visitor.label;
+      if (userData.text === text) continue;
+      userData.text = text;
+      writeLabel(map.image, lines);
+      map.needsUpdate = true;
+    }
+  }
+}
+
+/** An empty label over the head of a visitor. It is as large from everywhere. */
+function makeLabel({ object, lane }) {
+  const image = Object.assign(document.createElement('canvas'), { width: LABEL.width, height: LABEL.height });
+  const map = Object.assign(new THREE.CanvasTexture(image), { colorSpace: THREE.SRGBColorSpace });
+  const label = new THREE.Sprite(new THREE.SpriteMaterial({ map, sizeAttenuation: false, depthTest: false, fog: false }));
+  label.scale.set(LABEL.size * LABEL.width / LABEL.height, LABEL.size, 1);
+  label.center.set(0.5, -LABEL.raised * lane);
+  label.position.z = LABEL.above;
+  label.renderOrder = 1;
+  label.layers.set(DRAWN);
+  object.add(label);
+  return label;
+}
+
+/** Writes a name and, below it, what its owner does. */
+function writeLabel(canvas, [name, deeds]) {
+  const context = canvas.getContext('2d'), { width, height } = canvas, fonts = ['600 38px "Segoe UI", system-ui, sans-serif', '36px "Segoe UI", system-ui, sans-serif'];
+  const wide = Math.min(width, 36 + Math.max(...[name, deeds].map((text, i) => {
+    context.font = fonts[i];
+    return context.measureText(text).width;
+  })));
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = 'rgba(15, 20, 32, 0.85)';
+  context.beginPath();
+  context.roundRect((width - wide) / 2, 0, wide, height, 16);
+  context.fill();
+  context.textAlign = 'center';
+  context.fillStyle = '#fff';
+  [name, deeds].forEach((text, i) => {
+    context.font = fonts[i];
+    context.fillText(text, width / 2, i ? 104 : 48, width - 32);  // squeezed if it is too long
+  });
 }
